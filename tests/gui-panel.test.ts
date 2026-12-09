@@ -36,6 +36,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { request } from 'node:http';
+import { createHash } from 'node:crypto';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CLI = join(ROOT, 'bin', 'wbm.ts');
@@ -258,11 +259,32 @@ async function waitFor(expr: string, timeoutMs = 15_000, desc = expr): Promise<v
   }
 }
 
+/**
+ * 已经拍过的截图指纹（md5 -> 名字）。
+ *
+ * 用来抓「两张图一模一样」这种静默失败：截图是取证手段，一旦两张不同的
+ * 场景拍出同一张图，那份"证据"其实是零信息，而且看不出来 ——
+ * 实测 g5-reconnected 与 g6-no-token 曾经字节完全相同（都拍到了事件流页），
+ * 光看文件名完全无法察觉。
+ */
+const shotDigests = new Map<string, string>();
+
 async function shot(name: string): Promise<void> {
   try {
     await mkdir(SHOT_DIR, { recursive: true });
     const r = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
-    await writeFile(join(SHOT_DIR, `${name}.png`), Buffer.from(r.data, 'base64'));
+    const buf = Buffer.from(r.data, 'base64');
+    await writeFile(join(SHOT_DIR, `${name}.png`), buf);
+
+    const digest = createHash('md5').update(buf).digest('hex');
+    const dup = shotDigests.get(digest);
+    if (dup) {
+      // 不抛：截图本身不该让用例红（它可能真的长得像）。
+      // 但必须喊出来 —— 这正是那次漏掉的地方。
+      console.warn(`[wbm:gui] 截图 ${name}.png 与 ${dup}.png 字节完全相同，取证价值为零`);
+    } else {
+      shotDigests.set(digest, name);
+    }
   } catch {
     /* 截图是取证，不是断言；拍不到不该让用例红 */
   }
@@ -673,6 +695,10 @@ maybe('G5. Gate 死后界面不撒谎：连接状态与实体状态必须同时�
   const mgrText = await cdp!.evaluate<string>('document.querySelector("#tMgr")?.textContent ?? ""');
   assert.doesNotMatch(mgrText, /^Manager \w/, `Gate 已死，Manager 不该还显示在线：「${mgrText}」`);
 
+  // 同 g5-reconnected：截图要拍状态页，别拍成上一用例留下的页签。
+  await cdp!.evaluate(`document.querySelector('nav button[data-tab="status"]').click()`);
+  await waitFor('document.querySelector(\'section[data-tab="status"]\')?.hasAttribute("data-active")', 5_000);
+
   await shot('g5-disconnected');
 
   // ⑤ Gate 回来（真跑一次 wbm on），界面应自行恢复 —— SSE 自带重连 + 面板重连上游
@@ -692,6 +718,19 @@ maybe('G5. Gate 死后界面不撒谎：连接状态与实体状态必须同时�
   // ⑥ 恢复后灰位要撤掉，否则一次断线会让胶囊永久变淡
   const opacity = await cdp!.evaluate<string>('document.querySelector("#tQueue")?.style?.opacity ?? ""');
   assert.equal(opacity, '', `恢复后不该留着陈旧标记，实得 opacity="${opacity}"`);
+
+  // 截图前显式切到状态页。
+  //
+  // 这两张截图（g5-disconnected / g5-reconnected）本来是要给「断线 → 自动重连」
+  // 这个现象留证的，但原来没管当前在哪个页签 —— 用例之间共享同一个页面，
+  // G4 结束时停在队列页、G6 会切到事件流页，于是 G5 拍出来的图可能是任意一页。
+  // 实测 `g5-reconnected.png` 和 `g6-no-token.png` 曾经字节完全相同：
+  // 两张图都拍到了事件流页，一张"断线证据"实际上什么都没证明。
+  //
+  // 断言不依赖页签（#conn / #tGate / #tQueue 都在顶栏与状态页），
+  // 所以切换只是为了**让截图名副其实**。
+  await cdp!.evaluate(`document.querySelector('nav button[data-tab="status"]').click()`);
+  await waitFor('document.querySelector(\'section[data-tab="status"]\')?.hasAttribute("data-active")', 5_000);
 
   await shot('g5-reconnected');
 });
