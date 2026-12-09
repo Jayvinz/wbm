@@ -352,7 +352,11 @@ def op_ask(body: dict) -> dict:
                 break
             cond.wait(remain)
         if ask["status"] == "answered":
-            s["state"] = "working"
+            # 同样不能无条件置 working：等裁决期间会话可能已经 leave。
+            # 这里才是"复活"的真正入口——op_answer 里那一处只改一次，
+            # 但被唤醒的 ask 线程会紧接着把状态又刷回 working。
+            if s.get("state") not in ("left", "exited"):
+                s["state"] = "working"
             STORE.persist()
             return {"ok": True, "ask_id": ask["id"], "decision": ask["decision"],
                     "reason": ask["reason"], "status": "answered",
@@ -382,7 +386,13 @@ def op_answer(body: dict) -> dict:
                    answered_at=now())
         s = STORE.sessions.get(ask["session"])
         if s:
-            s["state"] = "working"
+            # 只把"仍在监管中"的会话唤醒回 working。
+            #
+            # 不能无条件置 working：会话可能已经 leave（甚至 exited），
+            # 此时它留下一条未裁决请示，人工事后补裁决会把它"复活"成
+            # working，状态视图里就出现一个明明已离开却显示在干活的行。
+            if s.get("state") not in ("left", "exited"):
+                s["state"] = "working"
         STORE.persist()
         STORE.ask_cond.notify_all()
     log_event("ask.answer", {"ask": ask_id, "decision": decision})

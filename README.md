@@ -188,7 +188,7 @@ shell 启动，那个 shell 被宿主注入了上百个变量，其中至少两�
 
 ## 测试
 
-66 个自动化用例，全部断言可观察行为，不 mock：
+68 个自动化用例，全部断言可观察行为，不 mock：
 
 ```bash
 python tests/test_all.py            # 全跑（约 4-6 分钟）
@@ -215,6 +215,7 @@ python tests/test_all.py -v         # 失败时打完整栈
 | spawn 用 `DETACHED_PROCESS` | 批处理包装器起不来，spawn 假成功 | 改 `CREATE_NO_WINDOW`；`.cmd/.bat` 显式经 `COMSPEC /c` |
 | spawn 失败无痕迹 | 进程秒退，会话永远停在 `spawned` | 加早退探测，失败即报错并记 `exit_reason` |
 | 裁决后查不到请示 | `/asks` 只返回 pending，无法对账 | 支持 `status=pending/answered/all` 与 `ask_id` 过滤；新增 `wbm asks` |
+| 裁决会“复活”已离开的会话 | leave 后补裁决，状态变回 `working`，在视图里显示"在干活" | `op_answer` 与 `op_ask` 唤醒路径都校验 `left/exited`，`leave` 不可逆 |
 
 也有几处是**测试自己写错了**（参数名记错、断言口径过窄），一并修正——
 这类也要记，否则下次还会踩：

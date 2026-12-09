@@ -347,6 +347,87 @@ def test_answer_unknown_ask(c: Ctx):
     ok(c.get("/ping")["ok"], "daemon 应存活")
 
 
+@case
+def test_answer_does_not_resurrect_left_session(c: Ctx):
+    """
+    裁决遗留请示不能把已离开的会话"复活"。
+
+    实际部署时踩到的：会话 leave 时留下一条未裁决请示，事后人工补裁决，
+    op_answer 无条件把 state 置成 working，于是状态视图里出现一个明明已
+    离开却显示"在干活"的行。leave 的语义应当是不可逆的，直到重新 join。
+    """
+    import threading
+    c.join("sL", "已离开者", policy="human")
+
+    # 造一条请示（leave 之前发起），但先不裁决
+    box = {}
+
+    def worker():
+        box["r"] = c.post("/ask", {"session": "sL", "question": "能删吗",
+                                   "timeout": 20})
+    t = threading.Thread(target=worker)
+    t.start()
+
+    pending = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            pending = items[0]
+            break
+        time.sleep(0.2)
+    ok(pending, "未产生待裁决")
+
+    # 会话离开监管（它那条请示还挂着）
+    r = c.post("/leave", {"session": "sL"})
+    ok(r.get("ok"), f"leave 失败: {r}")
+
+    sess = next(s for s in c.status()["sessions"] if s["id"] == "sL")
+    ok(sess["state"] == "left", f"leave 后应为 left，实际 {sess['state']}")
+
+    # 事后补裁决
+    c.post("/answer", {"ask_id": pending["id"], "decision": "stop", "by": "human"})
+    t.join(timeout=10)
+
+    sess = next(s for s in c.status()["sessions"] if s["id"] == "sL")
+    ok(sess["state"] == "left",
+       f"裁决把已离开的会话复活成了 {sess['state']}，leave 应不可逆")
+    # 也不能算进在线数
+    counts = c.status().get("counts") or {}
+    ok(counts.get("left", 0) >= 1, f"counts.left 未统计到已离开会话: {counts}")
+
+
+@case
+def test_answer_resumes_blocked_session(c: Ctx):
+    """正常情况：waiting 的会话被裁决后回到 working。"""
+    import threading
+    c.join("sB", "阻塞者", policy="human")
+
+    def worker():
+        c.post("/ask", {"session": "sB", "question": "继续吗", "timeout": 20})
+    t = threading.Thread(target=worker)
+    t.start()
+
+    pending = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            pending = items[0]
+            break
+        time.sleep(0.2)
+    ok(pending, "未产生待裁决")
+
+    sess = next(s for s in c.status()["sessions"] if s["id"] == "sB")
+    ok(sess["state"] in ("waiting", "blocked"),
+       f"等裁决时应为 waiting/blocked，实际 {sess['state']}")
+
+    c.post("/answer", {"ask_id": pending["id"], "decision": "continue"})
+    t.join(timeout=10)
+
+    sess = next(s for s in c.status()["sessions"] if s["id"] == "sB")
+    ok(sess["state"] == "working",
+       f"裁决后应回到 working，实际 {sess['state']}")
+
+
 # =====================================================================
 # 4. poll / blocked 状态保持
 # =====================================================================
