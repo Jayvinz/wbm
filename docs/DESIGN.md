@@ -35,7 +35,7 @@ wbm 是一个**多 agent 会话的消息中枢 + 裁决兜底**的标准 skill�
 | 5 | "谁是 Manager"靠推断 | 用 `last_seen` 猜活跃，谁最近说话谁是 | 显式租约 + 单调 epoch + 可测量的 `expiresAt` |
 | 6 | 身份自我声明 | 任何会话都能自称 manager 调 `/answer` | Gate 校验租约 token（不只是 epoch，epoch 是公开的） |
 | 7 | 策略散落在钩子里 | 钩子里的 Python 逻辑无法单测，改一处不知影响谁 | policy engine 收进 Gate，纯函数，可单测 |
-| 8 | critical 永远等人工 | 用"卡死"避免"误放行"，是更严重的失败 | 有限 deadline → `resolution{kind:fallback, value:halt}`（§5.4） |
+| 8 | critical 永远等人工 | 用"卡死"避免"误放行"，是更严重的失败 | 有限 deadline → `resolution{kind:fallback, value:halt}`（§5.5） |
 | 9 | 钩子阻塞会话 | 钩子内同步等消息，网络慢时整个会话卡住 | 钩子只做**有界**注入，超时即放弃本轮（§9.2） |
 
 ---
@@ -48,7 +48,7 @@ wbm 是一个**多 agent 会话的消息中枢 + 裁决兜底**的标准 skill�
 
 **I2 永不沉默** — `requiresReply: true` 的消息，终态必然有 `resolution`。四种来源之一：`reply` / `self` / `fallback` / `policy`。不存在"没人回就永远挂着"。
 
-**I3 永不无限等待** — 每个 `requiresReply` 都有有限 `deadline`。任何 `await` / `sleep` / 网络调用都必须带超时（§5.6）。
+**I3 永不无限等待** — 每个 `requiresReply` 都有有限 `deadline`。任何 `await` / `sleep` / 网络调用都必须带超时（§5.7）。
 
 **I4 至少一次投递** — 消息先落盘再回 ACK。接收方离线不丢，上线按 cursor 取。
 
@@ -442,7 +442,7 @@ function route(msg: Message, s: State): RouteDecision {
 │   │
 │   └─ 租约有效
 │         ├─ 投递 + 挂 deadline timer
-│         ├─ 到期未回复 → §5.4 的时限分级处理
+│         ├─ 到期未回复 → §5.5 的时限分级处理（含 pending→working 两段）
 │         └─ 期间租约失效（Manager 掉线/被接管）
 │               └─► 同"无租约"分支，立刻回信
 │
@@ -456,7 +456,7 @@ function route(msg: Message, s: State): RouteDecision {
 
 1. **无人可问时立刻回信，不让发送方等。** 等一个不存在的人是最差体验。
 2. **回信内容说明可行动选项**，不是干巴巴的 `"error"`：`{ ok:false, code:'manager-offline', hint:'可自行裁决(self) 或稍后重试' }`。
-3. **超时必须回信。** Manager 在线但一直不回，到 deadline 由 Gate 给结论（§5.4），并明确标注 `kind=policy|fallback`。
+3. **超时必须回信。** Manager 在线但一直不回，到 deadline 由 Gate 给结论（§5.5），并明确标注 `kind=policy|fallback`。
 
 ### 5.3 裁决执行：子代理扇出
 
@@ -475,22 +475,34 @@ function route(msg: Message, s: State): RouteDecision {
 ```
 Manager 会话收到一批待办（inbox 返回 N 条）
    │
-   ├─ 1. 分组：按「是否互相依赖」切分
+   ├─ 1. 认领：wbm start <id>...   ← 必须显式声明「我开始处理了」
+   │      产生 ask.started 事件，状态 pending → working
+   │      从此这条走 thinkBudget，不再走 queueFloor
+   │
+   ├─ 2. 分组：按「是否互相依赖」切分
    │      独立件 → 并行；有依赖 → 同组串行，组间并行
    │
-   ├─ 2. 扇出：每条（组）派一个子代理，携带最小上下文
+   ├─ 3. 扇出：每条（组）派一个子代理，携带最小上下文
    │      · 只给它这一条的问题 + 相关规则 + 必要背景
    │      · 不给它整个队列（否则每个子代理都重复读一遍全部上下文）
    │      · 结果格式固定：{decision, confidence, reason}
+   │      · 子代理跑超过 20s 仍未返回 → 发一次 wbm beat <id>（§5.4）
    │
-   ├─ 3. 汇聚：等全部返回（带整体超时）
+   ├─ 4. 汇聚：等全部返回（带整体超时）
    │      · 单个子代理失败不影响其余
    │      · 超时的子代理视为「无结论」，交回 Manager 决定
    │
-   └─ 4. 回写：批量 reply，一次 HTTP 提交多条
+   └─ 5. 回写：批量 reply，一次提交多条
           · 单条写入毫秒级，不构成瓶颈
           · 幂等：同一 ask_id 重复 reply 只第一次生效
 ```
+
+第 1 步的 `start` 是整个机制的关键闸门：
+
+- **不做 `start`**，消息停在 `pending`，走 `queueFloor`（等人来）
+- **做了 `start`**，状态转 `working`，改走 `thinkBudget`（人已经在想）
+
+这两段的时限可以差 3 倍以上，因为语义完全不同：前者在等一个可能不存在的人，后者在等一个已经开始的工作。
 
 #### 并发上限
 
@@ -502,7 +514,7 @@ Manager 会话收到一批待办（inbox 返回 N 条）
 | 6–10 | 5 | 两轮 |
 | > 10 | 5 | 超出部分排队，且必须分批反馈进度，避免发送方以为被遗忘 |
 
-默认 `concurrency = 5`，可在 `intent.json` 调整。**上限存在的意义不是省资源，而是让"最坏耗时"可计算**——这是能给 deadline 定值的前提。
+默认 `concurrency = 5`，可在 `intent.json` 调整。**上限存在的意义不是省资源，而是让"最坏耗时"可计算**——这是能给 `thinkBudget` 定值的前提。
 
 #### 子代理的结论不算最终裁决
 
@@ -526,34 +538,96 @@ Manager 会话收到一批待办（inbox 返回 N 条）
 
 关键原则：**扇出是优化，不是依赖。** 它失败时系统仍然给出结论（可能质量差些），而不是卡住。
 
-### 5.4 时限分级
+### 5.4 状态推进与心跳
 
-deadline 必须按「**排队等待 + 思考时间**」两段计算，不能只按单条思考时间：
-
-```
-deadline = createdAt + queueFloor(level) + thinkBudget(level)
-                                    ↑
-                          实际还会被 admitAt 修正：
-                          deadline = max(createdAt + queueFloor,
-                                         admitAt   + thinkBudget)
-```
-
-`admitAt` 是这条消息被纳入某批裁决的时刻。用 `max` 的原因：如果排队很久，纯按 `createdAt` 算会一进来就超期；纯按 `admitAt` 算又会让发送方等过久。两者取大，既保证发送方有下限，也保证 Manager 有足够思考时间。
-
-| level | queueFloor | thinkBudget | 到期处理 | 说明 |
-|-------|-----------|-------------|----------|------|
-| `info` | 600s | 120s | policy 裁决 | 常规件，规则够用 |
-| `low` | 300s | 120s | policy 裁决 | 同上 |
-| `high` | 180s | 120s | policy 裁决（无规则则 fallback 保守值） | 要人看，但不能无限等 |
-| `critical` | 300s | 180s | `fallback: halt` | 干净停下并报告，不卡死 |
-
-`thinkBudget` 与 §5.3 的并发上限共同给出**最坏耗时保证**：
+#### 三态与两段超时
 
 ```
-最坏耗时 ≈ queueFloor + 向上取整(队列深度 / 并发) × 单条上限
+pending ──start──► working ──reply──► resolved
+   │                  │
+   │                  └─beat─► working（刷新心跳，顺延 thinkDeadline）
+   │
+   └─queueDeadline 到──► expired（fallback）
+                          
+working ──thinkDeadline 到 且 心跳超时──► expired（fallback）
 ```
 
-举例：`high` + 队列 10 + 并发 5 + 单条 30s = 180s 内可完成两轮。若实际超出了，说明并发配置或单条耗时失控，**这是需要调参的信号，不是加大 deadline 的理由**——加 deadline 只会掩盖问题。
+两条 deadline 互不覆盖：
+
+| 状态 | 计时依据 | 到期的含义 |
+|------|----------|-----------|
+| `pending` | `queueDeadline = createdAt + queueFloor` | 一直没人认领，不必再等 |
+| `working` | `thinkDeadline = startedAt + thinkBudget`，可被心跳顺延 | 认领了但没进展，疑似卡死 |
+
+#### 心跳
+
+`wbm beat <id>` 的语义是「我还在处理这条，别兜底」。Gate 收到后：
+
+```ts
+type Heartbeat = {
+  at: number;            // 本次心跳时间
+  progress?: string;     // 可选：一句进展，纯给人看
+  round: number;         // 第几次心跳
+};
+```
+
+有效条件（三者同时成立才顺延）：
+
+1. 消息状态是 `working`（`pending` 和终态心跳无效）
+2. 调用者是当前租约持有者（token 校验，与 reply 同级别）
+3. 距上次心跳 ≥ `heartbeat.minInterval`（默认 10s，防止刷）
+
+顺延规则：
+
+```
+thinkDeadline = max(thinkDeadline, now + heartbeat.extension)   // extension 默认 60s
+总顺延次数 ≤ heartbeat.maxRounds（默认 6）
+```
+
+**顺延有硬上限**，这是 I3 的要求。`maxRounds × extension = 360s` 是绝对天花板，到顶后无论怎么心跳都兜底，并记 `ask.heartbeat-exhausted` 事件——这是明确的异常信号，说明某个裁决真的失控了，需要人介入，而不是无限续命。
+
+#### 为什么不靠"Manager 还活着"来推断
+
+旧设计的死路：只要 Manager 在线就认为它在处理。但 Manager 可能：
+- 卡在一个超长的推理上
+- 在等一个永远不返回的子代理
+- 已经崩了但进程还在
+
+心跳是**逐条的、显式的、可观测的**。它回答的是"这一条有没有进展"，而不是"那个会话还在不在"。前者是裁决需要的信号，后者不是。
+
+#### 反向收益：真决策可以给更长时限
+
+有了 `working` 这个明确状态，`thinkBudget` 可以设得比原 `deadline` 大得多，因为：
+
+- 只有**已经开始的**工作才受它约束，不会让排队中的消息白等
+- 心跳机制保证卡死的能被识别，不会真的无限期占用
+- 顺延上限保证最坏情况可计算
+
+这就是"没人管"和"在管"分离后的直接收益。
+
+### 5.5 时限分级
+
+`pending` 段与 `working` 段分开定值：
+
+| level | queueFloor（pending） | thinkBudget（working） | 顺延上限 | 到期处理 |
+|-------|----------------------|----------------------|---------|----------|
+| `info` | 600s | 300s | 6 × 60s | policy 裁决 |
+| `low` | 300s | 240s | 6 × 60s | policy 裁决 |
+| `high` | 180s | **300s** | 6 × 60s | policy（无规则则 fallback 保守值） |
+| `critical` | 300s | **600s** | 4 × 120s | `fallback: halt` |
+
+**注意 `high` 的两段是反的**：排队上限 180s < 思考预算 300s。这是有意的——宁可让发送方等短一点（没人管就早点兜底），一旦有人接手就给它足够时间把事想清楚。旧设计把两者塞进同一个 180s，等于强迫 Manager 在"刚认领就快超时"的状态下工作。
+
+对比旧设计：`high` 原来总时限 180s，Manager 一旦认领就必然时间不够。现在**排队上限仍是 180s**（保护发送方不被无限拖），但**真正开始思考后有 300s**，还能靠心跳再延最多 360s。总耗时上限变成：
+
+```
+最坏 = queueFloor + thinkBudget + (maxRounds × extension)
+high:  180 + 300 + 360 = 840s
+```
+
+发送方看到的仍是"180s 内要么有人开始处理，要么给结论"——**它不必知道后面还能多久**。这是关键：延长的是裁决端的工作时间，不是请求端的等待承诺。
+
+`deadline` 的两段值在消息创建时算定写入 journal，`start` 时写入 `startedAt`。Gate 重启后从 journal 恢复：`pending` 的重算 `queueDeadline`，`working` 的按 `startedAt + thinkBudget` 和我最后一次心跳取大。**timer 是加速器，journal 才是真相。**
 
 `critical` 的 `halt` 语义（v1 设计错误已修正）：
 
@@ -561,9 +635,7 @@ deadline = createdAt + queueFloor(level) + thinkBudget(level)
 - 是**结论**，不是**卡死**：会话可以继续接受新指令
 - 可被后续 `reply` 覆盖：用户后来答了，Gate 允许用 `reply` 覆盖 `fallback` 结论（仅这一类允许覆盖，其余不可）
 
-`deadline` 在消息创建时算定写入 journal，不依赖内存 timer。Gate 重启后从 journal 恢复，把已超期的当场兜底。**timer 是加速器，journal 才是真相。**
-
-### 5.5 policy engine
+### 5.6 policy engine
 
 纯函数，无 IO，可完整单测：
 
@@ -586,7 +658,7 @@ function advise(session: Session, msg: Message, rules: Rule[]): Advice;
 
 `wouldDecide(msg)`：这条会不会被规则当场裁掉？用于决定"要不要叫醒 Manager"——不需要人管的消息不该产生 `ask.pending` 噪音。
 
-### 5.6 有界性审计（每个可能的阻塞点）
+### 5.7 有界性审计（每个可能的阻塞点）
 
 | 阻塞点 | 上限 | 超时行为 |
 |--------|------|----------|
@@ -603,7 +675,7 @@ function advise(session: Session, msg: Message, rules: Rule[]): Advice;
 
 **静态检查进 CI**：AST 扫描 `src/` 下所有 `await`、`setTimeout`、`fetch`、`sleep`、`wait`，缺少显式 timeout 参数即失败。这是 I3 的机器保证，不靠自觉。
 
-### 5.7 劣化三态
+### 5.8 劣化三态
 
 ```
 normal ──► degraded ──► read-only
@@ -640,7 +712,7 @@ normal ──► degraded ──► read-only
 `msg.created` `msg.delivered` `msg.acked` `msg.resolved` `msg.expired` `msg.revoked` `msg.invalid-transition`
 
 ### 6.5 裁决
-`ask.pending`（需要人看）`ask.auto`（规则当场裁掉）`ask.answered` `ask.fallback` `ask.halt` `ask.overridden`
+`ask.pending`（需要人看）`ask.started`（已认领，转 working）`ask.beat`（心跳顺延）`ask.auto`（规则当场裁掉）`ask.answered` `ask.fallback` `ask.halt` `ask.overridden` `ask.heartbeat-exhausted`（顺延到顶，异常信号）
 
 ### 6.6 存储与运维
 `store.compacted` `store.degraded` `store.corrupt-recovered` `doctor.report` `service.installed` `service.removed`
@@ -724,6 +796,12 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
   wbm adjudicate [--batch] [--concurrency 5]
                                    取一批待办并扇出子代理裁决（§5.3）
                                    由 Manager 会话调用；--batch 一次处理全部
+
+裁决进度
+  wbm start <id>...                声明「我开始处理了」，pending → working
+                                   产生 ask.started，从此走 thinkBudget
+  wbm beat <id> [--progress <s>]  心跳，顺延 thinkDeadline（默认 +60s，上限 6 次）
+  wbm progress <id> <state>        更新可读进展（不参与计时，只给人看）
 
 消息
   wbm send <msg> [--to <id|manager>] [--level <l>]
@@ -869,7 +947,7 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 1. 读 snapshot.json（若有）→ 得到 seq=N 的投影
 2. 读 journal 中 seq > N 的事件 → 重放
 3. 扫描所有 requiresReply 且 status ∉ {resolved,expired}：
-   - deadline 已过 → 立即兜底（§5.4）
+   - deadline 已过 → 立即兜底（§5.5）
    - deadline 未过 → 重建 timer
 4. 检查租约：expiresAt 已过 → 记 manager.expired，进入"无人"状态
 5. 写 gate.ready
@@ -904,7 +982,7 @@ wbm/
       fallback.ts     # §5.2 兜底树
       timers.ts       # deadline 管理（唯一 timer 来源）
       lease.ts        # §4.3
-      policy.ts       # §5.5 纯函数
+      policy.ts       # §5.6 纯函数
       sse.ts
     service/
       index.ts        # 三级选择
@@ -984,20 +1062,31 @@ wbm/
 30. 扇出产生的 resolution，`by` 形如 `manager:sub-N`，`kind=reply`
 31. 扇出不可用时（模拟平台不支持）→ 退回串行且只处理最紧急 K 条，其余立即兜底
 
-**时限模型专项（§5.4）**
-32. `deadline = max(createdAt + queueFloor, admitAt + thinkBudget)`
-33. 排队很久后 `admitAt` 修正生效：不因 `createdAt` 早而一进来就超期
-34. 队列深度 × 单条耗时超过 `thinkBudget` 时**触发告警**而非静默兜底
+**时限模型专项（§5.5）**
+32. `pending` 走 `queueFloor`，`working` 走 `thinkBudget`，两条计时互不覆盖
+33. `start` 后立即改用 `startedAt + thinkBudget`，不再受 `queueDeadline` 约束
+34. 排队久后认领：不因 `createdAt` 早而一进来就超期
+35. 队列深度 × 单条耗时超过 `thinkBudget` 时**触发告警**而非静默兜底
+36. `high` 认领后可用 300s，远大于排队上限 180s（两段分离的直接收益）
+
+**心跳专项（§5.4）**
+37. `beat` 在 `working` 状态才有效；对 `pending` 发心跳被拒
+38. `beat` 需当前租约 token，冒充者被拒并记 `manager.rejected`
+39. 心跳间隔 < `minInterval`(10s) 被忽略，不刷计时
+40. 单次心跳顺延 60s；顺延 6 次后到顶，第 7 次无效且记 `ask.heartbeat-exhausted`
+41. 心跳顺延有绝对天花板（maxRounds × extension），不会无限续命
+42. 心跳中断（`thinkDeadline` 到且无新心跳）→ 兜底，`kind=fallback`
+43. Gate 重启后从 journal 恢复 `working` 状态，按 `startedAt + thinkBudget` 与最后一次心跳取大
 
 **CLI 通道专项（§7）**
-35. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
-36. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
-37. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
-38. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
+44. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
+45. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
+46. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
+47. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
 
 **收尾**
-39. shutdown 超过 8s 强制退出
-40. journal fsync 卡住 → 降级但服务继续
+48. shutdown 超过 8s 强制退出
+49. journal fsync 卡住 → 降级但服务继续
 
 ---
 
@@ -1010,17 +1099,19 @@ wbm/
 | **M1** | `core` + `store`（journal/投影/恢复）+ 假时钟单测 | L1 全绿；杀掉进程后重放状态一致 |
 | **M2** | `gate` 单例 + 固定端口 + endpoint + shutdown | 测试 10-17 全绿（常驻专项） |
 | **M3** | 路由 + 兜底树 + policy | 测试 1-9 全绿（兜底专项） |
-| **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-34、38 全绿；双会话手动走通 |
+| **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-36 全绿（时限模型专项）；双会话手动走通 |
+| **M4.5** | 状态推进 + 心跳（`start` / `beat` / `progress`） | 测试 37-43 全绿（心跳专项） |
 | **M5** | 扇出裁决 `adjudicate --batch` + `reply --batch` | 测试 24-31 全绿（扇出专项） |
 | **M6** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
-| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 35 全绿 |
+| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 44 全绿 |
 | **M8** | Web 面板 + doctor + gc | 排障一条命令定位 |
 
-三条排序理由，都是踩过的坑：
+四条排序理由，都是踩过的坑：
 
 1. **M2 在 M3 之前**——常驻不成立，兜底再优雅也没机会执行。
-2. **M5 在 M7 之前**——钩子唤醒的前提是 Manager 一轮能处理完，否则唤醒了也超时，白耗额度。
-3. **M4 的时限模型先于 M5 的扇出**——不先把 deadline 算对，扇出的效果无法验证（可能本来就够快，也可能本来必超）。
+2. **M4.5 在 M5 之前**——扇出的子代理跑久了要靠心跳续命；没有心跳就先把 `thinkBudget` 定死，扇出稍慢即被兜底。
+3. **M5 在 M7 之前**——钩子唤醒的前提是 Manager 一轮能处理完，否则唤醒了也超时，白耗额度。
+4. **M4 的时限模型先于 M5 的扇出**——不先把两段时限算对，扇出的效果无法验证（可能本来就够快，也可能本来必超）。
 
 ---
 
@@ -1046,5 +1137,6 @@ wbm/
 | 兜底 | 不存在 | 决策树 + 四类 resolution |
 | 超时 | 部分缺失 | 全链路有界 + CI 静态检查 |
 | **裁决** | **Manager 逐条串行，必超时** | **子代理扇出，并发有上限，最坏耗时可算** |
+| **裁决状态** | **只有一个 deadline，认领后必然时间不够** | **pending/working 两段计时 + 心跳顺延，真决策有 300s** |
 | **通信通道** | Python 钩子各自直连 | **统一 CLI，钩子与正常收发共用一条路径** |
 | 通信 | 存在 P2P 痕迹 | 唯一中枢，代码里没有 P2P 路径 |
