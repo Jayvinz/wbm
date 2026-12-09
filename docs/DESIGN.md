@@ -916,7 +916,10 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
   wbm ask <question> [--level <l>] [--wait 30s]
   wbm reply <id> <answer> [--kind reply|self]
   wbm reply --batch <file|->        批量 reply，一次提交多条（扇出汇聚用）
-  wbm inbox [--since <seq>] [--peek]      取待处理，--peek 不推进游标
+  wbm inbox [--since <seq>] [--peek] [--state <s>]
+                                   取待处理，--peek 不推进游标
+                                   --state 过滤 pending|working|escalated
+                                   escalated 条目单独标注，便于优先看
   wbm watch [--since <seq>] [--timeout 120s]
   wbm tail                                 跟 SSE 实时流
 
@@ -930,20 +933,49 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 `ask` 的返回值契约（决定调用方怎么写）：
 
 ```jsonc
-// 有结论（reply / policy / fallback 都算）
+// ① 有结论（reply / policy / fallback 都算）
 { "ok": true, "status": "resolved",
   "resolution": { "value": "continue", "kind": "policy", "by": "gate" } }
 
-// 无人可问，立刻回信
+// ② 无人可问，立刻回信
 { "ok": false, "code": "manager-offline",
   "hint": "可自行裁决，或 wbm claim 后自行接管" }
 
-// 短等待到期，还没结论（不是错误，不是卡死）
+// ③ 短等待到期，还没结论（不是错误，不是卡死）
 { "ok": true, "status": "pending", "id": "m_123",
   "hint": "稍后 wbm inbox 取" }
+
+// ④ 短等待到期，且已被转交人工
+{ "ok": true, "status": "pending", "id": "m_123",
+  "escalated": true, "escalatedAt": 1796805915, "humanSla": 900,
+  "hint": "已转人工，最迟 15 分钟内会有结论；不是没人管" }
 ```
 
-三种返回覆盖全部情况，**没有第四种（悬挂）**。这是 I2/I3 在接口层的落实。
+四种返回覆盖全部情况，**没有第五种（悬挂）**。这是 I2/I3 在接口层的落实。
+
+③ 与 ④ 都是 `status: pending`（都还没结论，都要稍后取），差别只在 `escalated` 标记。这样做的理由：
+
+- **调用方的基本分支不变**：判 `resolution` 有无 → 判 `status` → 都不是就稍后取。④ 不需要新增分支
+- **但能区分关键差异**：③ 是"排队中，可能马上有人接"，④ 是"明确在等人"。对调用方的决策不同——前者值得再等一会，后者该去做别的事
+- **`humanSla` 让调用方能算出预期**：知道最迟多久有结果，而不是盲目等
+
+`escalated` 为 `true` 时，`status` 一定是 `pending`（不可能同时是 `resolved`）。若收到 `status: resolved` + `escalated: true`，说明人工已答复，此时以 `resolution` 为准，`escalated` 仅作历史标记。
+
+`inbox` 返回的条目形态（`--json`）：
+
+```jsonc
+{ "ok": true, "state": "pending", "items": [
+    { "id": "m_12", "state": "pending", "level": "high",
+      "text": "数据库迁移是否可回滚？", "remainingMs": 120000,
+      "startedAt": null, "escalated": false }
+  ],
+  "escalated": [                      // 单独一组，不混入 items
+    { "id": "m_09", "level": "critical", "escalatedAt": 1796805915,
+      "remainingMs": 420000, "reason": "涉及生产库回滚" }
+  ] }
+```
+
+`escalated` 单列一组而非并入 `items`，直接对应上面「已转人工的条目不要混在待办里」的取舍：Manager 扫 `items` 就是全部要它自己判的，扫 `escalated` 只是知情。
 
 `reply --batch` 是扇出汇聚的专用入口，格式：
 
@@ -985,12 +1017,18 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
   m_13 [low]  日志级别默认值？
   m_14 [info] 测试用例命名规范？
   m_15 [critical] 生产是否允许直接改配置？
+  另有 1 条已转人工（m_09，剩 420s），无需你处理。
+
 无依赖关系，建议执行：wbm adjudicate --batch --concurrency 4
 （扇出后约 40s 可完成；当前最早一条剩余 120s）
 </system-reminder>
 ```
 
-注意最后一行：**把剩余时间和建议并发写进注入**，Manager 不需要自己算 deadline，直接照着执行。这是"减少一轮思考"的细节，但直接决定它能否在超时前完成。
+两个细节，都直接决定 Manager 能否在超时前完成：
+
+**① 把剩余时间和建议并发写进注入。** Manager 不用自己算 deadline，照着执行即可。
+
+**② 已转人工的条目不混在待办里。** `inbox` 默认只返回 `pending`/`working`，`escalated` 的单独一行汇总说明。否则 Manager 每轮都会看到它们、每轮都要判断一次"这条要不要我管"，纯属浪费轮次。
 
 `exit 2` 是唯一让会话"不结束"的原生机制，用它实现"Manager 留任"——但必须配合**预算**（最多续 N 轮）与**空闲检测**（连续 M 轮无新消息就停），否则会话永不退出。
 
@@ -1202,9 +1240,16 @@ wbm/
 54. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
 55. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
 
+**ask 返回契约专项（§8）**
+56. 四种返回互斥：`resolved` / `manager-offline` / `pending` / `pending+escalated`
+57. `escalated: true` 时 `status` 必为 `pending`（不可能与 `resolved` 并存）
+58. 人工答复后 `status` 转 `resolved`，`escalated` 仅作历史标记，以 `resolution` 为准
+59. `humanSla` 出现在 ④ 返回中，调用方能算出预期，不盲目等
+60. 不存在第五种返回：任何路径都必须给出四者之一
+
 **收尾**
-56. shutdown 超过 8s 强制退出
-57. journal fsync 卡住 → 降级但服务继续
+61. shutdown 超过 8s 强制退出
+62. journal fsync 卡住 → 降级但服务继续
 
 ---
 
@@ -1217,7 +1262,7 @@ wbm/
 | **M1** | `core` + `store`（journal/投影/恢复）+ 假时钟单测 | L1 全绿；杀掉进程后重放状态一致 |
 | **M2** | `gate` 单例 + 固定端口 + endpoint + shutdown | 测试 10-17 全绿（常驻专项） |
 | **M3** | 路由 + 兜底树 + policy | 测试 1-9 全绿（兜底专项） |
-| **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-36 全绿（时限模型专项）；双会话手动走通 |
+| **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-36 全绿（时限模型专项）；测试 56-60 全绿（ask 契约）；双会话手动走通 |
 | **M4.5** | 状态推进 + 心跳 + escalate（`start` / `beat` / `escalate`） | 测试 37-51 全绿（心跳 + critical 出口专项） |
 | **M5** | 扇出裁决 `adjudicate --batch` + `reply --batch` | 测试 24-31 全绿（扇出专项） |
 | **M6** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
