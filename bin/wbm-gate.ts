@@ -149,7 +149,36 @@ const rt = new GateRuntime({
  * 单例已经在 Gate 内部保证（锁 + 端口 + endpoint），
  * 所以这里不需要「先检测再启动」——那反而会引入 TOCTOU。
  */
-const started = await rt.start();
+/**
+ * 启动超时。
+ *
+ * ## 为什么必须有
+ *
+ * `rt.start()` 内部要拿锁、绑端口、恢复 journal。任何一步的 promise 卡住
+ * （比如锁竞争后的等待、端口 bind 在某些 Windows 状态下的挂起），
+ * `await` 就永远不返回，进程既不 listening 也不退出 —— 变成一个**僵尸**。
+ *
+ * 实测抓到过：一个 Gate 进程活着、没有监听任何端口、日志里也没有「就绪」，
+ * 它就是卡在这儿。危害不只是浪费内存 —— 它会占着锁，让后续启动被判定
+ * 「已有实例在运行」（`already-running`），于是 `wbm on` 反复失败，
+ * 用户只看到「起不来」而不知道为什么。
+ *
+ * 15s 的依据：正常启动实测 < 10ms，给 1500 倍余量足够覆盖冷启动 + 大 journal
+ * 重放；再久就不是慢，是死住了。
+ */
+const START_TIMEOUT_MS = 15_000;
+
+const started = await Promise.race([
+  rt.start(),
+  new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error(`启动超过 ${START_TIMEOUT_MS}ms 未完成`)), START_TIMEOUT_MS).unref?.(),
+  ),
+]).catch((err: unknown) => {
+  // 卡住也要留痕：这是「僵尸进程」的唯一线索
+  log(`启动超时或被拒：${err instanceof Error ? err.message : String(err)}`);
+  writeExit('start-timeout', 1);
+  process.exit(1);
+});
 
 if (!started.ok) {
   if (started.reason === 'already-running') {
