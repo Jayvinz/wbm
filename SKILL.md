@@ -5,6 +5,22 @@ description: 多 Agent 会话之间的消息中枢与裁决兜底。当需要跨
 
 # wbm — 多会话消息闸门
 
+## 先确认命令可用
+
+本文所有 `wbm xxx` 都假设 `wbm` 是你的 PATH 上的命令。如果 `which wbm` 没结果，
+先装一次（只往你自己的目录写，不需要管理员权限）：
+
+```bash
+node scripts/install-cli.mjs          # 装到 ~/bin，POSIX 出 wbm，Windows 另出 wbm.cmd
+node scripts/install-cli.mjs --print  # 只看看会生成什么
+node scripts/install-cli.mjs --remove # 卸载
+```
+
+装完新开终端。如果提示「不在 PATH 里」，照它给出的那行 `export PATH` 做即可。
+
+> 为什么必须装：技能目录不在 PATH 上。不装的话下面每一条命令都得写成
+> `node --experimental-strip-types "<技能目录>/bin/wbm.ts" ...`。
+
 ## 这个技能解决什么
 
 你手上有多个 Agent 会话在同时干活。它们之间需要传话、需要有人拍板，
@@ -135,6 +151,17 @@ wbm hook install        # 打印要粘进宿主配置的片段（不会替你改
 wbm hook run stop       # 手工验一次，看看会注入什么
 wbm hook status         # 看续轮预算用了多少
 ```
+
+也可以用脚本一次装好（会识别 WorkBuddy / codebuddy / Claude 三家的配置位置）：
+
+```bash
+node scripts/install-hooks.mjs                # 自动探测
+node scripts/install-hooks.mjs --host workbuddy --force
+node scripts/install-hooks.mjs --remove
+```
+
+它默认**不覆盖**已有钩子（退出码 2）—— 钩子会改变会话行为，两边打架很难查。
+确认要覆盖时显式加 `--force`。
 
 钩子做两件事：
 

@@ -19,7 +19,9 @@
     "test:gui": "node --test --experimental-strip-types tests/gui-panel.test.ts",
     "test:e2e": "node --test --experimental-strip-types tests/e2e-real.test.ts",
     "test:four": "node --experimental-strip-types scripts/e2e-four-pane.mjs",
-    "hooks:install": "node scripts/install-hooks.mjs"
+    "hooks:install": "node scripts/install-hooks.mjs",
+    "cli:install": "node scripts/install-cli.mjs",
+    "cli:remove": "node scripts/install-cli.mjs --remove"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
