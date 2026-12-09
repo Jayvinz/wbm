@@ -59,6 +59,20 @@ export interface RuntimeOptions {
   level?: GateLevel;
   /** 不写真实 log 文件（测试用） */
   quiet?: boolean;
+  /**
+   * 停机完成后的回调，参数是停机原因。
+   *
+   * ## 为什么需要它
+   *
+   * `stop()` 只负责**收拾现场**（存盘、关端口、清锁），它不退出进程 ——
+   * 这是对的，因为库代码不该替宿主决定生死。
+   *
+   * 但入口层（bin/wbm-gate.ts）需要知道「已经收拾完了」，才能写遗言并退出。
+   * 早先没有这个接缝，于是 `fbm off` 走 HTTP `/shutdown` → runtime 内部
+   * 自己 stop 完就停在那儿，进程既不退出也不留任何记录。实测表现为
+   * 「优雅停机之后 exit.json 一直是空的」，下次启动把正常结束误报成被杀。
+   */
+  onStopped?: (reason: string) => void;
 }
 
 export class GateRuntime {
@@ -496,6 +510,14 @@ export class GateRuntime {
     this.scheduler = null;
     this.journal = null;
     this.stopping = false;
+
+    // 收拾完了，交给入口层决定要不要退出进程。
+    // 包在 try 里：回调抛错不能让人以为「停机失败」——现场其实已经收拾干净了。
+    try {
+      this.opts.onStopped?.(reason);
+    } catch {
+      /* 入口层的问题，不是停机的问题 */
+    }
   }
 }
 

@@ -19,6 +19,7 @@ import { ensureGate, describeEnsureFailure, defaultGateEntry } from '../client/e
 import { readEndpoint } from '../gate/endpoint.ts';
 import { readIntent, setEnabled, writeIntent } from '../gate/intent.ts';
 import { paths, portBase, VERSION } from '../core/paths.ts';
+import { peekLock } from '../gate/singleton.ts';
 import { formatRemaining, formatTs } from '../core/clock.ts';
 import { worstCaseMs, timingFor } from '../core/timing.ts';
 import { readMe, writeMe, clearMe, dropToken, type Me } from './me.ts';
@@ -244,13 +245,20 @@ export async function cmdDoctor(p: Parsed): Promise<CmdResult> {
   const checks: Array<{ name: string; ok: boolean; detail: string }> = [];
 
   // 1. 意图
+  //
+  // 「启用」本身是 ✓，但如果处在**冷却中**就不能算健康：冷却意味着上一次
+  // 拉起失败了。旧代码只看 `intent.enabled`，于是「一直在启动失败、一直在
+  // 冷却」的机器也显示 ✓，这恰好把最该被看见的问题盖住了。
   const intent = await readIntent(ps.intent);
+  const cooling = intent.cooldownUntil > Date.now();
   checks.push({
     name: 'intent',
-    ok: true,
-    detail: intent.enabled
-      ? `启用（by ${intent.by}）`
-      : `关闭（by ${intent.by}）—— 任何路径都不会拉起`,
+    ok: !cooling,
+    detail: cooling
+      ? `启用但有${Math.ceil((intent.cooldownUntil - Date.now()) / 1000)}s 冷却（上一次拉起失败，by ${intent.by}）`
+      : intent.enabled
+        ? `启用（by ${intent.by}）`
+        : `关闭（by ${intent.by}）—— 任何路径都不会拉起`,
   });
 
   // 2. endpoint + 端口
@@ -280,15 +288,24 @@ export async function cmdDoctor(p: Parsed): Promise<CmdResult> {
     if (p.alive) {
       checks.push({ name: 'endpoint', ok: true, detail: `127.0.0.1:${ep.port} nonce 匹配` });
     } else {
-      // 没应答。要分清是「残留」还是「刚起还没 listen」。
-      const stale = !isFresh(hbEarly, Date.now());
-      checks.push({
-        name: 'endpoint',
-        ok: false,
-        detail: `127.0.0.1:${ep.port} 无响应（残留文件：心跳${
-          stale ? '已陈旧' : '还新鲜，可能正在启动'
-        }）—— 执行 wbm restart 清理`,
-      });
+      // 没应答。要分清三种情况，措辞和处置都不同：
+      // - 心跳还新鲜 → 可能正在启动/正在忙，别急着动它
+      // - 心跳陈旧 + 锁里的 pid 已死 → 进程真的没了，`restart` 一步恢复
+      // - 心跳陈旧但 pid 还活着 → 进程卡住（事件循环堵死），restart 才对
+      const fresh = isFresh(hbEarly, Date.now());
+      const { holderAlive } = await import('../gate/singleton.ts');
+      const lockNow = await peekLock(ps.lock);
+      const holderLive = lockNow ? await holderAlive(lockNow) : false;
+
+      let detail: string;
+      if (fresh) {
+        detail = `127.0.0.1:${ep.port} 暂未应答（心跳还新鲜，可能正在启动或正忙）—— 稍等再试`;
+      } else if (!holderLive) {
+        detail = `127.0.0.1:${ep.port} 无响应（Gate 进程已退出）—— 执行 wbm restart 拉起`;
+      } else {
+        detail = `127.0.0.1:${ep.port} 无响应（进程 pid=${lockNow?.pid} 还在但不应答，可能卡住）—— 执行 wbm restart`;
+      }
+      checks.push({ name: 'endpoint', ok: false, detail });
     }
   }
 
@@ -359,15 +376,25 @@ export async function cmdDoctor(p: Parsed): Promise<CmdResult> {
   }
 
   // 5. 锁文件
-  const { peekLock } = await import('../gate/singleton.ts');
+  //
+  // 这里必须真的判死锁的持有者是否活着，不能用 `|| true` 糊过去。
+  // 早先的写法 `ok: !lock || lock.pid === process.pid || true` 结尾那个
+  // `|| true` 让这一项**永远为真** —— 锁里写着一个早已退出的 pid 时，
+  // doctor 照样打 ✓。这是最坏的一种绿：它恰好在你最需要它的时候骗你。
   const lock = await peekLock(ps.lock);
-  checks.push({
-    name: 'lock',
-    ok: !lock || lock.pid === process.pid || true,
-    detail: lock
-      ? `pid=${lock.pid} nonce=${lock.nonce} port=${lock.port}`
-      : '无（未运行）',
-  });
+  if (!lock) {
+    checks.push({ name: 'lock', ok: true, detail: '无（未运行，正常）' });
+  } else {
+    const { holderAlive } = await import('../gate/singleton.ts');
+    const live = await holderAlive(lock);
+    checks.push({
+      name: 'lock',
+      ok: live,
+      detail: live
+        ? `pid=${lock.pid} nonce=${lock.nonce} port=${lock.port}`
+        : `pid=${lock.pid} 已退出但锁还在（残留）—— wbm restart 会清掉`,
+    });
+  }
 
   // 6. 会话态
   const me = await readMe(ps.me);
