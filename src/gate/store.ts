@@ -5,12 +5,7 @@
  * 这样客户端拿到的每个成功响应都对应一条已持久化的事件，
  * 崩溃重启后不会出现「客户端以为成功、Gate 却不知道」的分歧。
  */
-import type {
-  EventType,
-  Message,
-  ProjectedState,
-  WbmEvent,
-} from '../core/types.ts';
+import type { EventType, Message, WbmEvent } from '../core/types.ts';
 import type { ProjectedState as PS } from '../store/projection.ts';
 import { applyEvent, emptyState } from '../store/projection.ts';
 import type { Journal } from '../store/journal.ts';

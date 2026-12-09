@@ -8,7 +8,8 @@
  * 2. 回信内容说明可行动选项，不是干巴巴的 error
  * 3. 超时必须回信，标注 kind=policy|fallback
  */
-import type { Message, ProjectedState } from '../core/types.ts';
+import type { Message } from '../core/types.ts';
+import type { ProjectedState } from '../store/projection.ts';
 import { isOverdue } from '../core/timing.ts';
 
 export type RouteDecision =

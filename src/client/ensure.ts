@@ -39,7 +39,7 @@ export type EnsureResult =
 
 export interface EnsureOptions {
   home?: string;
-  /** Gate 入口脚本的绝对路径。默认从当前模块位置推断 bin/wbm-gate.mjs */
+  /** Gate 入口脚本的绝对路径。默认从当前模块位置推断 bin/wbm-gate.ts */
   gateEntry?: string;
   /** 注入用：测试里替换掉真实 spawn */
   spawnGate?: (entry: string, home: string) => { pid: number | undefined };
@@ -159,7 +159,9 @@ function spawnDetached(entry: string, home: string): { pid: number | undefined }
     fd = undefined;
   }
 
-  const child = spawn(process.execPath, [entry, 'serve'], {
+  // 必须带 --experimental-strip-types：入口是 .ts，Node 默认不剥离类型。
+  // （Node 22 上是这个 flag 名；23+ 默认开启，加了也无害。）
+  const child = spawn(process.execPath, ['--experimental-strip-types', entry, 'serve'], {
     detached: true,
     stdio: ['ignore', fd ?? 'ignore', fd ?? 'ignore'],
     env: { ...process.env, WBM_HOME: home, WBM_GATE_DAEMON: '1' },
@@ -170,10 +172,10 @@ function spawnDetached(entry: string, home: string): { pid: number | undefined }
   return { pid: child.pid };
 }
 
-function defaultGateEntry(): string | null {
-  // 入口与当前模块同包：<pkg>/bin/wbm-gate.mjs
+export function defaultGateEntry(): string | null {
+  // 入口与当前模块同包：<pkg>/bin/wbm-gate.ts
   try {
-    const here = new URL('../../bin/wbm-gate.mjs', import.meta.url);
+    const here = new URL('../../bin/wbm-gate.ts', import.meta.url);
     if (here.protocol === 'file:') return join(decodeURIComponent(here.pathname.replace(/^\/([A-Za-z]:)/, '$1')));
   } catch {
     /* 落空 */
@@ -183,8 +185,11 @@ function defaultGateEntry(): string | null {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => {
-    const t = setTimeout(r, ms);
-    t.unref?.();
+    // 刻意**不** unref：这是「主动等待就绪」，进程必须活着等。
+    // unref 会让事件循环在没有其他句柄时直接退出，
+    // 表现为 CLI 报 "unsettled top-level await" 然后以 13 退出——
+    // 实测踩到过，很容易被误诊成「Gate 起不来」。
+    setTimeout(r, ms);
   });
 }
 

@@ -25,6 +25,30 @@ export type ClientResult<T> =
   | { ok: false; kind: 'bad-endpoint'; error: string }
   | { ok: false; kind: 'http'; status: number; error: string; data: unknown };
 
+/**
+ * 从失败结果里读 Gate 给的错误体。
+ *
+ * 只有 `kind: 'http'` 那一支带 `data`（Gate 返回的错误体），
+ * offline/timeout/bad-endpoint 压根没有响应体。调用方直接 `r.data`
+ * 会撞类型错误 —— 这不是类型系统太严，是它正确指出
+ * 「这三种情况下根本没有 data」。
+ *
+ * 返回 `null` 表示没有可用的错误体，调用方落到自己的默认码。
+ */
+export function httpErrorBody<T extends { code?: string; hint?: string } = { code?: string; hint?: string }>(
+  r: { ok: false; kind: string } & Record<string, unknown>,
+): T | null {
+  if (r.kind !== 'http') return null;
+  const body = r.data;
+  if (!body || typeof body !== 'object') return null;
+  return body as T;
+}
+
+/** 只取错误码，最常见的情形。 */
+export function errorCodeOf(r: { ok: false; kind: string } & Record<string, unknown>): string | undefined {
+  return httpErrorBody(r)?.code;
+}
+
 export interface CallOptions {
   timeoutMs?: number;
   method?: 'GET' | 'POST';

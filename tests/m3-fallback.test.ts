@@ -19,7 +19,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GateRuntime } from '../src/gate/runtime.ts';
-import { GateClient } from '../src/client/http.ts';
+import { GateClient, errorCodeOf } from '../src/client/http.ts';
 import { FakeClock } from '../src/core/clock.ts';
 import { createMessage } from '../src/core/state.ts';
 import { BUILTIN_POLICY, advise, wouldDecide, describeAdvice } from '../src/gate/policy.ts';
@@ -362,7 +362,7 @@ test('6. 兜底结论可被 reply 覆盖；非兜底结论不可', async () => {
     token: cl.data.token,
   });
   assert.equal(r2.ok, false, '人的结论不该被第二个人悄悄改掉');
-  if (!r2.ok) assert.equal(r2.data?.code, 'already-resolved');
+  if (!r2.ok) assert.equal(errorCodeOf(r2), 'already-resolved');
 });
 
 test('6c. policy 结论不可被覆盖（规则判过的要重新走流程）', async () => {
@@ -390,7 +390,7 @@ test('6c. policy 结论不可被覆盖（规则判过的要重新走流程）', 
     token: cl.data.token,
   });
   assert.equal(ov.ok, false, 'policy 结论不属于「兜底」，不该允许覆盖');
-  if (!ov.ok) assert.equal(ov.data?.code, 'already-resolved');
+  if (!ov.ok) assert.equal(errorCodeOf(ov), 'already-resolved');
 });
 
 test('6b. 第二次覆盖被拒（兜底只有一次改判机会）', async () => {

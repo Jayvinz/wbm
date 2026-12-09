@@ -596,20 +596,31 @@ test('级别：没有 service 标记时如实报 L3，不假装常驻', async ()
   assert.equal(await detectLevel(h), 'L3');
 });
 
-test('级别：有 service 标记时报 L1', async () => {
+test('级别：由实现方式决定，不看残留的 service.json', async () => {
   const h = await home('level-l1');
   await mkdir(h, { recursive: true });
-  for (const kind of ['task-scheduler', 'launchd', 'systemd']) {
+
+  // 早先这里读 service.json 判断「装没装系统服务」。
+  // 那套方案已整体推翻：装服务要往用户系统里写东西，越过插件边界。
+  // 现在级别由实现方式自述（liveness），残留的标记文件不构成任何保证 ——
+  // 而且「装了服务」也不等于「服务在跑」，把它当能力是错的。
+  for (const kind of ['task-scheduler', 'launchd', 'systemd', 'supervisor']) {
     await writeFile(join(h, 'service.json'), JSON.stringify({ kind }), 'utf8');
-    assert.equal(await detectLevel(h), 'L1', `${kind} 应报 L1`);
+    assert.equal(
+      await detectLevel(h),
+      'L3',
+      `残留的 ${kind} 标记不该让级别变成 L1/L2 —— 配置不是能力`,
+    );
   }
 });
 
-test('级别：L3 的 levelNote 必须说明「不保证常在」', async () => {
+test('级别：L3 的说明必须讲清代价，且不提「装系统服务」', async () => {
   const { describeLevel } = await import('../src/gate/lifecycle.ts');
   const note = describeLevel('L3');
-  assert.match(note, /不保证常在|降级/);
-  assert.match(note, /service install/);
+  // 要如实说清「什么时候它会不在」，这是用户唯一需要知道的代价
+  assert.match(note, /不保证常在|随用随起|刚启动/);
+  // 绝不能建议去注册系统服务：那不是插件的边界
+  assert.doesNotMatch(note, /service install|计划任务|launchd|systemd/);
 });
 
 test('状态里带 levelNote，用户看得到「它到底靠不靠得住」', async () => {

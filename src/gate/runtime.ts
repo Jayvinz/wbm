@@ -31,6 +31,8 @@ import { createGateServer } from './server.ts';
 import { acquireGate, shutdown, describeLevel, type RunningGate } from './lifecycle.ts';
 import { readIntent, writeIntent } from './intent.ts';
 import { BUILTIN_POLICY, parsePolicy, type Policy } from './policy.ts';
+import { liveness, HEARTBEAT_INTERVAL_MS } from './liveness.ts';
+import { writeFileAtomic } from '../core/atomic.ts';
 import * as ops from './ops.ts';
 import { checkAll } from '../core/invariants.ts';
 
@@ -71,6 +73,7 @@ export class GateRuntime {
   private store: GateStore | null = null;
   private scheduler: DeadlineScheduler | null = null;
   private server: Server | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private gate: RunningGate | null = null;
   private ctx: ops.OpCtx | null = null;
 
@@ -287,6 +290,11 @@ export class GateRuntime {
       }
       this.server = server;
 
+      // 心跳文件：给「端口探测失败时」留一条旁证。
+      // 纯文件，不占端口；判活仍以 ping 的 nonce 为准，这里只是辅助信号。
+      // unref 掉：它不该阻止进程退出（否则 SIGTERM 后还要等一个定时器）。
+      this.startHeartbeat(p.home);
+
       store.emit('gate.ready', {
         port: this.gate.endpoint.port,
         level,
@@ -323,6 +331,29 @@ export class GateRuntime {
     void this.snapshot
       ?.save(this.store!.current, VERSION)
       .catch((err) => this.log(`快照失败：${String(err)}`));
+  }
+
+  /**
+   * 心跳文件。
+   *
+   * 每 5s 写一次 `{ts, pid}`，供「端口探测失败时」判断到底是死了还是忙。
+   * 判活仍以 ping 的 nonce 为准（心跳只证明进程在写文件，不证明它能应答），
+   * 两者是**与**关系：双条件都失败才断言「死了」。
+   *
+   * 定时器 unref：它不该阻止进程退出。
+   */
+  private startHeartbeat(home: string): void {
+    const file = joinPath(home, 'heartbeat');
+    const write = (): void => {
+      const body = JSON.stringify({ ts: this.clock.wallMs(), pid: process.pid });
+      void writeFileAtomic(file, body).catch(() => {
+        // 心跳写不了不是致命问题：它是旁证，不是真相来源
+      });
+    };
+    write();
+    const t = setInterval(write, HEARTBEAT_INTERVAL_MS);
+    t.unref();
+    this.heartbeatTimer = t;
   }
 
   /** 周期维护：会话掉线、租约过期、不变式自检。 */
@@ -407,6 +438,10 @@ export class GateRuntime {
     this.stopping = true;
 
     this.scheduler?.stop();
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
 
     const store = this.store;
     const ctx = this.ctx;
@@ -493,19 +528,12 @@ function listen(server: Server, port: number): Promise<NodeJS.ErrnoException | n
 /**
  * 推断常驻级别。
  *
- * 不猜：只看 service 安装时写的标记文件。没有标记就是 L3——
- * 假装 L3 等于常驻会让用户在最需要它的时候发现它不在。
+ * 由**实现方式**决定，不由探测决定 —— 所以这里直接取 liveness() 的自述。
+ *
+ * 早先读 `service.json` 判断「装没装系统服务」，那是把配置当成了能力：
+ * 装了服务但没起来时它照样报 L1。而且那套方案要往用户系统里写东西，
+ * 已经整体推翻（见 liveness.ts 顶部说明）。
  */
-export async function detectLevel(home: string): Promise<GateLevel> {
-  try {
-    const raw = await readFile(joinPath(home, 'service.json'), 'utf8');
-    const o = JSON.parse(raw) as { kind?: string };
-    if (o?.kind === 'task-scheduler' || o?.kind === 'launchd' || o?.kind === 'systemd') {
-      return 'L1';
-    }
-    if (o?.kind === 'supervisor') return 'L2';
-    return 'L3';
-  } catch {
-    return 'L3';
-  }
+export async function detectLevel(_home: string): Promise<GateLevel> {
+  return liveness().level;
 }

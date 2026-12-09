@@ -15,6 +15,7 @@ import type {
   Lease,
   Level,
   Message,
+  MessageStatus,
   Resolution,
   Session,
   Timing,
@@ -59,6 +60,13 @@ export interface OpError {
   error: string;
   code: string;
   hint?: string;
+}
+
+export interface Actor {
+  /** 身份：租约里记的 sessionId，用于校验归属 */
+  sessionId: string;
+  /** 审计标签：写进 resolution.by / 事件，不参与权限判断 */
+  by: string;
 }
 
 export function err(code: string, error: string, hint?: string): OpError {
@@ -255,6 +263,13 @@ export interface SendInput {
   body: string;
   level: Level;
   type?: 'notify' | 'ask';
+  /**
+   * 依赖指针：这条在等另一条先有结论。
+   *
+   * 扇出前必须靠它分组。丢掉它，Manager 只能看到一堆平铺的待办，
+   * 于是把有依赖的两条并行派出去，得到两个互相矛盾的结论。
+   */
+  correlId?: string;
 }
 
 export interface SendOk {
@@ -288,6 +303,7 @@ export function send(ctx: OpCtx, input: SendInput): SendOk | OpError {
     subject: input.subject,
     body: input.body,
     level: input.level,
+    correlId: input.correlId,
   });
 
   // notify 不需要 reply，直接落盘
@@ -495,7 +511,7 @@ export interface IdOk {
 export function start(
   ctx: OpCtx,
   id: string,
-  by: string,
+  actor: Actor,
   token?: string,
 ): IdOk | OpError {
   const msg = ctx.store.message(id);
@@ -503,14 +519,16 @@ export function start(
   if (!msg.requiresReply) return err('not-ask', '这条消息不需要回复');
 
   if (token) {
-    const v = verifyLease(ctx, by, token);
+    // 身份用 sessionId，不是展示名
+    const v = verifyLease(ctx, actor.sessionId, token);
     if (!v.ok) return v;
   }
 
   const now = ctx.store.now;
   try {
-    const next = applyStart(msg, by, now);
-    ctx.store.emit('ask.started', { message: next, by });
+    // startedBy 记身份：verifyLease 与心跳核对都要用它
+    const next = applyStart(msg, actor.sessionId, now);
+    ctx.store.emit('ask.started', { message: next, by: actor.by, session: actor.sessionId });
     ctx.reschedule();
     return {
       ok: true,
@@ -536,13 +554,13 @@ export function start(
 export function beat(
   ctx: OpCtx,
   id: string,
-  options: { by: string; token?: string; progress?: string; asHuman?: boolean },
+  options: { actor: Actor; token?: string; progress?: string; asHuman?: boolean },
 ): IdOk | OpError {
   const msg = ctx.store.message(id);
   if (!msg) return err('no-message', `消息 ${id} 不存在`);
 
   if (options.token) {
-    const v = verifyLease(ctx, options.by, options.token);
+    const v = verifyLease(ctx, options.actor.sessionId, options.token);
     if (!v.ok) return v;
     touchLease(ctx, v.lease);
   }
@@ -576,7 +594,8 @@ export function beat(
     };
   }
 
-  const r = applyBeat(msg, options.by, now, options.progress);
+  // startedBy 存的是身份；这里必须用 sessionId 比对，用展示名会永远不匹配
+  const r = applyBeat(msg, options.actor.sessionId, now, options.progress);
   if (!r.accepted) {
     if (r.exhausted) {
       ctx.store.emit('ask.heartbeat-exhausted', { id });
@@ -584,6 +603,22 @@ export function beat(
         'heartbeat-exhausted',
         '顺延次数已用尽',
         '这是异常信号：某条裁决失控，将按 deadline 兜底',
+      );
+    }
+    // 必须把真实原因传出去。早先一律报「先 start 认领」，
+    // 于是 10 秒内的正常心跳被说成没认领 —— 用户会重复 start，把状态搅乱。
+    if (r.reason === 'too-soon') {
+      return err(
+        'beat-too-soon',
+        `心跳太频繁：还差 ${Math.ceil((r.retryInMs ?? 0) / 1000)}s`,
+        '同一个 deadline 周期内的心跳不叠加，等一会儿再发即可',
+      );
+    }
+    if (r.reason === 'not-mine') {
+      return err(
+        'not-owner',
+        '这条不是你认领的',
+        `认领者才能心跳；需要接手请 wbm start ${id} 重新认领`,
       );
     }
     return err(
@@ -598,6 +633,7 @@ export function beat(
   ctx.store.emit('ask.beat', {
     message: r.message,
     progress: options.progress ?? null,
+    by: options.actor.by,
   });
   ctx.reschedule();
   return {
@@ -613,15 +649,29 @@ export function escalate(
   ctx: OpCtx,
   id: string,
   reason: string,
-  by: string,
+  actor: Actor,
   token?: string,
+  options?: { asHuman?: boolean },
 ): IdOk | OpError {
   const msg = ctx.store.message(id);
   if (!msg) return err('no-message', `消息 ${id} 不存在`);
   if (!msg.requiresReply) return err('not-ask', '这条消息不需要回复');
 
-  if (token) {
-    const v = verifyLease(ctx, by, token);
+  // escalate 是 Manager 写操作，**必须**带 token。
+  //
+  // 早先写成 `if (token) {...}`，于是不传 token 就绕过全部校验 ——
+  // 任何人都能把别人的裁决一脚踢给人类，把 Manager 架空。
+  // 这条路径要么是 Manager（有 token），要么是人工干预（带 `asHuman`）。
+  if (!token) {
+    if (!options?.asHuman) {
+      return err(
+        'token-required',
+        'escalate 需要 Manager 凭证',
+        '先 wbm claim 拿 token；或以 --as human 表示人工干预',
+      );
+    }
+  } else {
+    const v = verifyLease(ctx, actor.sessionId, token);
     if (!v.ok) return v;
     touchLease(ctx, v.lease);
   }
@@ -629,7 +679,7 @@ export function escalate(
   const now = ctx.store.now;
   try {
     const next = applyEscalate(msg, reason, now);
-    ctx.store.emit('ask.escalated', { message: next, reason, by });
+    ctx.store.emit('ask.escalated', { message: next, reason, by: actor.by });
     ctx.reschedule();
     return {
       ok: true,
@@ -669,6 +719,14 @@ export interface InboxItem {
   startedAt: number | null;
   beatRounds: number;
   advice: string | null;
+  /**
+   * 依赖指针：这条在等另一条先有结论。
+   *
+   * 必须暴露出来，否则 Manager 无从判断「这两条能不能同时派子代理」。
+   * 把有依赖的两条并行，会得到两个互相矛盾的结论 —— 而且要等到
+   * 发送方都用完了才发现。分组是扇出的前置条件，不是可选优化。
+   */
+  correlId: string | null;
 }
 
 export interface InboxOk {
@@ -719,6 +777,7 @@ export function inbox(
       startedAt: m.startedAt,
       beatRounds: m.heartbeat?.round ?? 0,
       advice: announceAdvice(adv),
+      correlId: m.correlId,
     };
   };
 
@@ -890,9 +949,26 @@ export function adjudicate(
     if (!v.ok) return v;
     touchLease(ctx, v.lease);
   } else {
+    // 无 token 时**必须**确认调用者就是租约持有者。
+    //
+    // 早先这里只检查「有没有租约」，不看「租约是不是你的」，
+    // 于是任何 worker 都能调 adjudicate 把整个队列一次性认领走，
+    // 真正的 Manager 反而没活了。认领是排他动作，身份必须核对。
     const lease = ctx.store.current.lease;
     if (!lease || lease.expiresAt <= ctx.store.now) {
       return err('no-lease', '当前没有 Manager', '先执行 wbm claim');
+    }
+    if (lease.sessionId !== opts.session) {
+      ctx.store.emit('manager.rejected', {
+        sessionId: opts.session,
+        reason: 'adjudicate-without-token',
+        current: lease.sessionId,
+      });
+      return err(
+        'not-manager',
+        '只有 Manager 可以批量认领',
+        `当前 Manager 是 ${lease.sessionId}；需要 token 或先 claim`,
+      );
     }
   }
 
@@ -1147,6 +1223,70 @@ export function status(
       enabled: intent.enabled,
       concurrency: intent.concurrency,
       by: intent.by,
+    },
+  };
+}
+
+// ---------------------------------------------------------------- 单条查询
+
+/**
+ * 单条消息的精确状态。
+ *
+ * `inbox` 只能看到「还在等的」，一旦得出结论就从列表里消失，
+ * 客户端于是无法区分「刚出结论」和「压根没见过这条」。
+ * 这个接口专门补上这个洞：只要消息还在 store 里，就能拿到准确答案。
+ *
+ * 必须返回 `found` 而不是 404：调用方（CLI 轮询）需要区分
+ * 「还没轮到」与「id 根本不存在」，两者的处置完全不同。
+ */
+export interface QueryOk {
+  ok: true;
+  found: boolean;
+  message: {
+    id: string;
+    status: MessageStatus;
+    level: Level;
+    subject: string;
+    createdAt: number;
+    /** 当前状态对应的 deadline（三态各自的，不是统一取 deadline 字段） */
+    deadline: number | null;
+    remainingMs: number | null;
+    resolution: Resolution | null;
+    escalated: boolean;
+    escalatedAt: number | null;
+    /** escalated 段还剩多久（只有 escalated 时非 null） */
+    humanSlaRemainingMs: number | null;
+    startedAt: number | null;
+    beatRounds: number;
+  } | null;
+}
+
+export function query(ctx: OpCtx, id: string): QueryOk {
+  const now = ctx.store.now;
+  const m = ctx.store.message(id);
+  if (!m) return { ok: true, found: false, message: null };
+
+  const escalated = m.status === 'escalated';
+  const d = effectiveDeadline(m);
+
+  return {
+    ok: true,
+    found: true,
+    message: {
+      id: m.id,
+      status: m.status,
+      level: m.level,
+      subject: m.subject,
+      createdAt: m.createdAt,
+      deadline: d,
+      remainingMs: d === null ? null : d - now,
+      resolution: m.resolution,
+      escalated,
+      escalatedAt: m.escalatedAt,
+      humanSlaRemainingMs:
+        escalated && m.escalationDeadline !== null ? m.escalationDeadline - now : null,
+      startedAt: m.startedAt,
+      beatRounds: m.heartbeat?.round ?? 0,
     },
   };
 }

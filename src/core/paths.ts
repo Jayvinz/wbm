@@ -14,6 +14,49 @@ export function homeDir(): string {
   return join(homedir(), '.wbm');
 }
 
+/**
+ * 会话标识：宿主的 session_id，由钩子从 stdin 拿到并注入环境变量。
+ *
+ * 为什么需要它：同一台机器上可能同时有多个 Agent 会话（这正是要解决的问题）。
+ * 如果所有会话共用一份 `me` 文件，B 的 join 会把 A 的 token 覆盖掉，
+ * A 下一次写操作就会莫名其妙地「不是 Manager」。
+ *
+ * 没设时返回 undefined，退回单会话模式（`me`）—— 命令行手工使用就是这个场景，
+ * 那时确实只有一个人。
+ */
+export function sessionKey(): string | undefined {
+  const s = process.env.WBM_SESSION;
+  if (!s) return undefined;
+  const t = s.trim();
+  return t || undefined;
+}
+
+/**
+ * 把会话标识收敛成安全的文件名。
+ *
+ * session_id 来自外部输入，可能含 `/`、`..`、空格，直接拼进路径就是路径穿越。
+ * 这里只保留 `[A-Za-z0-9_-]`，其余一律替换，并截断到 64 字符。
+ * 不需要可逆 —— 它只用来分文件，真实 id 在文件内容里。
+ */
+function safeKey(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+  return cleaned || '_';
+}
+
+/**
+ * 会话态文件的位置。
+ *
+ * 有 session key 时放 `home/sessions/<key>`，没有时用 `home/me`。
+ *
+ * **为什么不是 `home/me/<key>`**：那会让 `home/me` 变成一个目录，
+ * 而单会话模式（命令行手工用）需要它是文件。两种形态争同一个路径，
+ * 结果就是「先跑过钩子，之后 wbm whoami 报 EISDIR」。
+ * 分到 `sessions/` 子目录下，两个形态互不干扰。
+ */
+export function mePath(home: string, key = sessionKey()): string {
+  return key ? join(home, 'sessions', safeKey(key)) : join(home, 'me');
+}
+
 export function paths(home = homeDir()) {
   return {
     home,
@@ -25,7 +68,7 @@ export function paths(home = homeDir()) {
     heartbeat: join(home, 'heartbeat'),
     policy: join(home, 'policy.json'),
     log: join(home, 'gate.log'),
-    me: join(home, 'me'),
+    me: mePath(home),
   };
 }
 

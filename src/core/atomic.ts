@@ -15,7 +15,7 @@
  * 2. **带退避的有限重试**。只针对 EPERM/EBUSY/EACCES 这类瞬时错误，
  *    且**有次数上限**——不能变成「无限重试」。
  */
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 /** 同进程内同路径的写队列。key 是绝对/规范化路径。 */
@@ -37,10 +37,21 @@ function isTransient(err: unknown): boolean {
   return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES' || code === 'EEXIST';
 }
 
+/**
+ * 重试退避。
+ *
+ * **刻意不 `unref()`。** 这一点很反直觉，但踩过：
+ * 如果这个定时器被 unref，而进程此刻恰好没有别的活跃句柄
+ * （一次性 CLI 写完文件就结束、钩子收尾阶段），Node 会认为
+ * 「没事可做了」直接退出 —— 于是 `await writeFileAtomic(...)` 永远不返回，
+ * 那次写入静默消失，连报错都没有。
+ *
+ * 代价是重试期间进程多活约 180ms（5 次 × 12ms 递增）。这个代价是值得付的：
+ * 宁可晚退出，不可写丢了还说写成功了。
+ */
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => {
-    const t = setTimeout(r, ms);
-    t.unref?.();
+    setTimeout(r, ms);
   });
 }
 
@@ -66,17 +77,29 @@ export async function writeFileAtomic(
       await writeFile(tmp, text, 'utf8');
 
       let lastErr: unknown = null;
+      let moved = false;
       for (let i = 0; i < MAX_RETRIES; i++) {
         try {
           await rename(tmp, path);
-          return;
+          moved = true;
+          break;
         } catch (err) {
           lastErr = err;
           if (!isTransient(err)) break;
           await sleep(RETRY_BASE_MS * (i + 1));
         }
       }
-      throw lastErr;
+
+      // rename 没成功就必须自己收拾残局。
+      //
+      // 不收拾的后果不是「多个文件」这么轻：临时名带 pid 和随机串，
+      // 每次失败都留一个，永远没人清理 —— 用户目录里会慢慢积一堆
+      // 看不出用途的 `heartbeat.tmp-1234-7-x9f2a1`。
+      // 而这里恰恰是最可能失败的地方（EPERM 重试用尽）。
+      if (!moved) {
+        await unlink(tmp).catch(() => {});
+        throw lastErr;
+      }
     });
 
   // 队列只关心「有没有完成」，不传递值

@@ -111,8 +111,15 @@ async function handle(
       return;
     }
 
-    // I4：成功响应前必须落盘。只对写操作做，读操作 commit 是浪费。
-    if (method === 'POST' && reply.commit !== false && reply.code < 400) {
+    // 写操作一律落盘，**包括失败**。
+    //
+    // 早先这里是 `reply.code < 400`，于是被拒绝的尝试（错 token、心跳到顶）
+    // emit 了 manager.rejected / ask.heartbeat-exhausted 却永远不落盘 ——
+    // 崩溃后这些记录全丢，审计断链。而拒绝记录恰恰是最需要留痕的部分：
+    // 它回答「谁在什么时候试图越权」「哪条裁决失控了」。
+    //
+    // 读操作仍然跳过：它们不 emit 任何事件，commit 纯属浪费。
+    if (method === 'POST' && reply.commit !== false) {
       await deps.store.commit();
     }
 
@@ -178,15 +185,18 @@ async function dispatch(
 
   switch (path) {
     case '/status':
-      return ok(
-        ops.status(ctx, {
+      return {
+        code: 200,
+        // 纯读：不 emit、不改状态，commit 是白跑一次 fsync
+        commit: false,
+        body: ops.status(ctx, {
           port: deps.endpoint.port,
           level: deps.endpoint.level,
           levelNote: describeLevel(deps.endpoint.level),
           startedAt: deps.startedAt,
           version: deps.version,
         }),
-      );
+      };
 
     case '/join': {
       const r = ops.join(ctx, {
@@ -233,6 +243,7 @@ async function dispatch(
         body: str(c.body.body),
         level: levelOf(str(c.body.level, 'info')),
         type: c.body.type === 'notify' ? 'notify' : 'ask',
+        correlId: str(c.body.correlId) || undefined,
       });
       if (!r.ok) return bad(r);
       // 无人可问时走 200 + resolution，不算 HTTP 错误——发送方要的是结论，不是状态码
@@ -260,24 +271,33 @@ async function dispatch(
       const ids = Array.isArray(c.body.ids)
         ? (c.body.ids as unknown[]).filter((x): x is string => typeof x === 'string')
         : [str(c.body.id)];
-      const by = str(c.body.by, str(c.body.session, 'manager'));
+      // 身份与展示名分开：sessionId 校验权限，by 只进审计
+      const actor = {
+        sessionId: str(c.body.session, str(c.body.by, 'manager')),
+        by: str(c.body.by, str(c.body.session, 'manager')),
+      };
       const token = str(c.body.token) || undefined;
-      const results = ids.map((id) => ops.start(ctx, id, by, token));
-      if (results.length === 1 && results[0]) {
-        const one = results[0];
-        return one.ok ? ok(one) : bad(one);
-      }
-      return ok({ ok: true, results });
+      const results = ids.map((id) => ops.start(ctx, id, actor, token));
+      // 必须**恒定**返回 {results}，不能「单条时摊平」。
+      // 摊平会让调用方要写两套解析分支，而 CLI 只写了一套，
+      // 于是 wbm start <一个id> 直接崩在 `results.filter is not a function`。
+      // 形状统一比省一层字段值钱。
+      return ok({ ok: results.every((r) => r.ok), results });
     }
 
     case '/beat': {
       const r = ops.beat(ctx, str(c.body.id), {
-        by: str(c.body.by, str(c.body.session, 'manager')),
+        actor: {
+          sessionId: str(c.body.session, str(c.body.by, 'manager')),
+          by: str(c.body.by, str(c.body.session, 'manager')),
+        },
         token: str(c.body.token) || undefined,
         progress: str(c.body.progress) || undefined,
         asHuman: bool(c.body.asHuman) ?? false,
       });
-      return r.ok ? ok(r) : bad(r, r.code === 'heartbeat-exhausted' ? 409 : 400);
+      return r.ok
+        ? ok(r)
+        : bad(r, r.code === 'heartbeat-exhausted' || r.code === 'beat-too-soon' ? 409 : 400);
     }
 
     case '/escalate': {
@@ -285,10 +305,14 @@ async function dispatch(
         ctx,
         str(c.body.id),
         str(c.body.reason, '未说明原因'),
-        str(c.body.by, str(c.body.session, 'manager')),
+        {
+          sessionId: str(c.body.session, str(c.body.by, 'manager')),
+          by: str(c.body.by, str(c.body.session, 'manager')),
+        },
         str(c.body.token) || undefined,
+        { asHuman: bool(c.body.asHuman) ?? false },
       );
-      return r.ok ? ok(r) : bad(r, 403);
+      return r.ok ? ok(r) : bad(r, r.code === 'token-required' ? 401 : 403);
     }
 
     case '/inbox': {
@@ -297,13 +321,15 @@ async function dispatch(
         st === 'working' || st === 'escalated' || st === 'all' || st === 'pending'
           ? st
           : 'pending';
-      return ok(
-        ops.inbox(ctx, {
+      return {
+        code: 200,
+        commit: false,
+        body: ops.inbox(ctx, {
           session: str(c.body.session),
           state,
           limit: num(c.body.limit),
         }),
-      );
+      };
     }
 
     case '/adjudicate': {
@@ -324,6 +350,13 @@ async function dispatch(
         token: str(c.body.token) || undefined,
       });
       return r.ok ? ok(r) : bad(r, 403);
+    }
+
+    case '/query': {
+      const id = str(c.body.id);
+      if (!id) return { code: 400, body: { ok: false, code: 'bad-args' }, commit: false };
+      // 纯读：CLI 会高频轮询这个接口，每次 fsync 就为了什么都没变，纯浪费
+      return { code: 200, commit: false, body: ops.query(ctx, id) };
     }
 
     case '/intent': {

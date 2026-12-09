@@ -16,6 +16,7 @@ import type {
   Timing,
 } from './types.ts';
 import {
+  BEAT_MIN_INTERVAL_MS,
   initialDeadlines,
   onBeat,
   onEscalate,
@@ -119,10 +120,28 @@ export function applyStart(m: Message, by: string, now: number): Message {
   };
 }
 
+/**
+ * 心跳被拒的原因。
+ *
+ * 必须细分：`too-soon` 是「等会儿再来」，`not-mine` 是「这不归你管」，
+ * `not-working` 是「状态不对，先 start」。三者对调用方的处置完全不同。
+ * 早先只有一个 `accepted: false`，结果 10 秒内的心跳被报成
+ * 「先 wbm start 认领」—— 明明已经认领了，纯属误导。
+ */
+export type BeatReject =
+  | 'not-working'
+  | 'not-mine'
+  | 'too-soon'
+  | 'exhausted';
+
 export interface BeatResult {
   message: Message;
   accepted: boolean;
   exhausted: boolean;
+  /** accepted=false 时说明原因；accepted=true 时为 null */
+  reason: BeatReject | null;
+  /** too-soon 时还差多少毫秒才能再心跳 */
+  retryInMs: number | null;
 }
 
 /** 心跳：只对 working 有效。escalated 下无效（已交出去，不该继续占）。 */
@@ -133,10 +152,22 @@ export function applyBeat(
   progress?: string,
 ): BeatResult {
   if (m.status !== 'working') {
-    return { message: m, accepted: false, exhausted: false };
+    return {
+      message: m,
+      accepted: false,
+      exhausted: false,
+      reason: 'not-working',
+      retryInMs: null,
+    };
   }
   if (m.startedBy && m.startedBy !== by) {
-    return { message: m, accepted: false, exhausted: false };
+    return {
+      message: m,
+      accepted: false,
+      exhausted: false,
+      reason: 'not-mine',
+      retryInMs: null,
+    };
   }
 
   const current = m.thinkDeadline ?? m.deadline ?? now;
@@ -150,7 +181,17 @@ export function applyBeat(
   );
 
   if (!res.accepted) {
-    return { message: m, accepted: false, exhausted: res.exhausted };
+    // 区分「太频繁」与「次数用尽」：前者等一会儿还能用，后者只能 escalate
+    const ref = m.heartbeat?.at ?? m.startedAt;
+    const tooSoon =
+      !res.exhausted && ref !== null && now - ref < BEAT_MIN_INTERVAL_MS;
+    return {
+      message: m,
+      accepted: false,
+      exhausted: res.exhausted,
+      reason: res.exhausted ? 'exhausted' : tooSoon ? 'too-soon' : 'not-mine',
+      retryInMs: tooSoon ? BEAT_MIN_INTERVAL_MS - (now - (ref ?? now)) : null,
+    };
   }
 
   return {
@@ -162,13 +203,21 @@ export function applyBeat(
     },
     accepted: true,
     exhausted: false,
+    reason: null,
+    retryInMs: null,
   };
 }
 
 /** 人工顺延：只对 escalated 有效。 */
 export function applyHumanBeat(m: Message, now: number): BeatResult {
   if (m.status !== 'escalated') {
-    return { message: m, accepted: false, exhausted: false };
+    return {
+      message: m,
+      accepted: false,
+      exhausted: false,
+      reason: 'not-working',
+      retryInMs: null,
+    };
   }
   const current = m.escalationDeadline ?? m.deadline ?? now;
   const res = onHumanBeat(
@@ -179,7 +228,13 @@ export function applyHumanBeat(m: Message, now: number): BeatResult {
   );
 
   if (!res.accepted) {
-    return { message: m, accepted: false, exhausted: res.exhausted };
+    return {
+      message: m,
+      accepted: false,
+      exhausted: res.exhausted,
+      reason: res.exhausted ? 'exhausted' : 'not-working',
+      retryInMs: null,
+    };
   }
 
   return {
@@ -191,6 +246,8 @@ export function applyHumanBeat(m: Message, now: number): BeatResult {
     },
     accepted: true,
     exhausted: false,
+    reason: null,
+    retryInMs: null,
   };
 }
 

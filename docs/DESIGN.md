@@ -28,7 +28,7 @@ wbm 是一个**多 agent 会话的消息中枢 + 裁决兜底**的标准 skill�
 
 | # | 现象 | 真实根因 | 新方案对策 |
 |---|------|----------|-----------|
-| 1 | 守护进程"用一会就没了" | 裸 `Popen` 拉起，**随机端口**（`--port 0`）。进程其实还活着，只是端口变了；下一个会话连旧端口失败，判定"没起"，再拉一个。多个会话各自拉 → 雪崩重启（实测日志 6 条 listening / 6 个端口） | 固定端口 + endpoint 文件 + 单例抢占 + 服务化托管（§3） |
+| 1 | 守护进程"用一会就没了" | 裸 `Popen` 拉起，**随机端口**（`--port 0`）。进程其实还活着，只是端口变了；下一个会话连旧端口失败，判定"没起"，再拉一个。多个会话各自拉 → 雪崩重启（实测日志 6 条 listening / 6 个端口） | 固定端口 + endpoint 文件 + 单例抢占 + 有界惰性拉起（§3） |
 | 2 | `down` 关不掉 | `down` 只是 `taskkill`，没有持久化"用户希望它停"这个**意图**；任何自愈逻辑都会把它拉回来 | `intent.json` 的 `enabled` 位：关 = 声明意图，不是杀进程（§3.6） |
 | 3 | 裁决靠活连接送达 | ask 的结果挂在内存 condition 上，会话断开即丢，重连后无从得知 | 消息落 journal，receiver 凭 cursor 重放（§11） |
 | 4 | 全量 JSON 重写 | 每次状态变更重写整个 `state.json`，进程被杀即全丢 | append-only journal + 批量 fsync + 周期快照 |
@@ -64,24 +64,34 @@ wbm 是一个**多 agent 会话的消息中枢 + 裁决兜底**的标准 skill�
 
 ## 3. 进程模型与常驻
 
-### 3.1 三个角色
+### 3.1 两个角色
 
 ```
-┌─────────────┐   HTTP + SSE    ┌──────────────────────┐
-│  Client     │ ◄─────────────► │  Gate（常驻，单例）   │
-│  （CLI/钩子）│                 │  ┌────────────────┐  │
-│  短命，随用随起│                │  │ router         │  │
-└─────────────┘                 │  │ policy engine  │  │
-                                │  │ fallback       │  │
-┌─────────────┐                 │  │ timers         │  │
-│  Supervisor │ ── 拉起/重启 ──► │  │ journal        │  │
-│ 服务管理器/guardian              │  └────────────────┘  │
-└─────────────┘                 └──────────────────────┘
+┌──────────────┐   HTTP + SSE    ┌──────────────────────┐
+│  Client      │ ◄─────────────► │  Gate（常驻，单例）   │
+│  （CLI/钩子） │                 │  ┌────────────────┐  │
+│  短命，随用随起│                 │  │ router         │  │
+└──────────────┘                 │  │ policy engine  │  │
+        │                        │  │ fallback       │  │
+        │ 不在就拉起（惰性）        │  │ timers         │  │
+        └───────────────────────►│  │ journal        │  │
+                                 │  └────────────────┘  │
+                                 └──────────────────────┘
 ```
 
 - **Client**：会话内调用，几十毫秒级退出。不持有状态，不假设 Gate 在。
 - **Gate**：唯一常驻进程，持有全部状态与决策权。
-- **Supervisor**：Gate 的生死由它管，不由 Client 管。这是 v1 最大的架构错误——**让 Client 负责拉起常驻进程，必然在并发下雪崩**。
+
+**没有第三个角色。** 早先设计过 Supervisor（系统服务 / guardian 互保），已废弃，理由见 §3.3。
+
+那 v1「让 Client 负责拉起常驻进程必然雪崩」怎么解决？——**把互斥放在 Gate 里，而不是放在拉起方**。任意多个 Client 同时 `ensureGate()` 是安全的：
+
+1. 拉起前先读 endpoint + `ping` 校验 `nonce`，多数情况直接返回，根本不 spawn
+2. 真要 spawn 时，多个进程会同时抢单例锁（§3.4）；`open(path,'wx')` 是原子的，**只有一个赢**
+3. 输的那些进程不等结果，直接轮询 endpoint 等赢家就绪
+4. 起不来就写 cooldown，60s 内不再试
+
+所以「谁拉起」不再重要，重要的是「拉起之后谁活着」——这由锁和 endpoint 决定，与调用者数量无关。
 
 ### 3.2 为什么裸进程保不住
 
@@ -93,64 +103,60 @@ wbm 是一个**多 agent 会话的消息中枢 + 裁决兜底**的标准 skill�
 4. **系统睡眠/休眠** — 休眠后 socket 半死，`connect` 仍成功但请求超时
 5. **随机端口导致"看起来死了"** — 最隐蔽的一条，v1 就栽在这里
 
-前四条靠 Supervisor 解决，第五条靠固定端口解决。
+解法对应：1、2 靠 `detached: true` + `unref()` + stdio 重定向到日志文件；3 靠下次调用时的惰性恢复（§3.3）；4 靠缩短单次请求超时 + 重试一次；5 靠固定端口 + endpoint 文件 + `nonce` 校验。
 
-### 3.3 三级常驻策略（自动选优）
+**没有一条依赖操作系统替我们记住进程。**
 
-启动时探测环境，选当前可用的最高级别，并把级别写进 `gate.info`，`wbm status` 如实展示。
+### 3.3 常驻保障：L3 惰性（唯一实现）
 
-| 级别 | 机制 | 前提 | 保证 |
-|------|------|------|------|
-| **L1 服务化** | Windows 计划任务（`ONLOGON` + `RestartOnFailure`）／ macOS LaunchAgent（`KeepAlive`）／ Linux `systemd --user`（`Restart=always`） | 有对应用户级服务管理器 | 登录后自动起、崩溃自动重启、无终端依赖 |
-| **L2 互保** | `gate` 与 `guardian` 两个进程互看心跳，任一方死另一方重启它 | 无服务管理器权限 | 崩溃自愈；重启机器后需首次触发 |
-| **L3 惰性** | 钩子/CLI 发现 Gate 不在则 `ensureGate()`（带全局锁 + 冷却） | 无 | 随用随起；**不保证一直在** |
+这是个**插件**，不是系统软件。这条边界直接决定了常驻方案能做什么、不能做什么。
 
-**不假装 L3 等于常驻。** 如果当前级别是 L3，`wbm status` 必须显式提示"降级：进程不保证常在，建议执行 `wbm service install`"。诚实报级比虚假承诺重要。
+#### 为什么不做系统服务
 
-#### Windows 计划任务（L1）
+早先实现过 L1：Windows 计划任务（XML + `RestartOnFailure`）、macOS LaunchAgent（`SuccessfulExit=false`）、Linux `systemd --user`（`Restart=always` + `linger`）。三平台都跑通了，然后整体删除。理由不是"多平台麻烦"：
 
-用 XML 定义而非命令行参数，因为需要 `RestartOnFailure`：
+1. **会往用户系统里留东西。** 装服务要写系统目录、改注册表 / launchd / systemd 状态。一个会话管理插件不该有这种权限；更糟的是用户卸载插件后残留还在，下次开机还在跑一个已经没人维护的进程。
+2. **三个平台的语义对不齐。** launchd 的 `SuccessfulExit=false`、systemd 的 `Restart=always`、计划任务的 `RestartOnFailure` 对「正常退出」的理解各不相同。想统一「用户主动 `off` 之后不许被拉起」这条语义，只能靠一堆平台特例，而特例是 bug 的温床。
+3. **它不是插件该干的事。** 插件的边界是自己的源码目录 + 自己的数据目录。越过这条线就是「在做操作系统的事」，而插件没有资格也没有责任去承担系统级语义。
 
-```xml
-<Settings>
-  <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-  <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>   <!-- 不限时 -->
-  <RestartOnFailure>
-    <Interval>PT1M</Interval>
-    <Count>3</Count>
-  </RestartOnFailure>
-  <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-  <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-</Settings>
+#### 那怎么保证「一直在」
+
+用**惰性拉起（lazy spawn）**：不追求「任何时刻都在」，只保证**任何一次调用都不会因为 Gate 不在而失败**。
+
+| 场景 | 表现 |
+|------|------|
+| Gate 正常运行 | 直接连，无额外开销 |
+| Gate 崩溃了 | 下一次 CLI 调用 / 钩子触发时自动拉起，恢复用时通常 < 1s |
+| 用户主动 `off` | `intent.enabled=false`，任何路径都不拉起（I7） |
+| 机器刚启动，还没有任何会话 | **Gate 不在**——这是有意的取舍 |
+| 拉起失败 | 写 cooldown 60s，期间快速失败并明确报错，不反复重试 |
+
+代价说清楚：**「机器刚启动、且还没有任何会话碰过它」这段时间 Gate 不在。** 这段窗口里没人发消息，也就没有消息会丢——消息是落盘的，离线目标走 store-only（§5.2）。
+
+#### 级别由实现方式自述，不由探测决定
+
+```ts
+// src/gate/liveness.ts
+export function liveness(): LivenessStatus {
+  return {
+    level: 'L3',
+    note: '随用随起：钩子/CLI 发现不在就拉起；崩溃后下次调用即恢复。不保证机器刚启动时就在。',
+    hint: '需要更强保障时，可由 Agent 会话侧挂守护钩子（不写入系统服务）',
+  };
+}
 ```
 
-注册：`schtasks /Create /XML <tmp.xml> /TN wbm-gate /F`
-撤销：`schtasks /Delete /TN wbm-gate /F`
+这个函数**不做任何 IO**。级别是编译期常量，不是运行时探测结果。
 
-`MultipleInstancesPolicy=IgnoreNew` 是第二道单例保险：即使锁逻辑有 bug，任务计划也不会起第二个。
+早先的版本去读 `service.json` 判断「装没装服务」，那是把**配置**当成了**能力**——装了服务但服务没起来时，它照样报 L1。诚实报级要求：报告的是「这套实现能保证什么」，而不是「用户配了什么」。
 
-#### macOS LaunchAgent（L1）
+`wbm status` 必须原样展示 `note` 与 `hint`。降级不是错误，是设计。
 
-`~/Library/LaunchAgents/com.wbm.gate.plist`：
+#### 未来若要更强（L2 也是可选的，L1 不会回来）
 
-```xml
-<key>RunAtLoad</key><true/>
-<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-<key>ThrottleInterval</key><integer>10</integer>
-```
+唯一可接受的加强方式是**会话侧守护钩子**：由 Agent 会话在自己的生命周期里周期性调一次 `wbm status`（几毫秒），顺带维持 Gate 存活。仍然只碰自己的目录，不碰系统。
 
-`SuccessfulExit=false` 意味着"正常退出不重启，异常退出才重启"——配合 §3.6 的 `enabled` 语义，用户主动 `down` 后不会被拉起。
-
-#### Linux systemd --user（L1）
-
-```ini
-[Service]
-ExecStart=%h/.wbm/bin/wbm.mjs gate run
-Restart=always
-RestartSec=2
-```
-
-再加 `loginctl enable-linger $USER`，否则登出即停。
+但这条也**默认不做**：它会让每个会话都多一次调用，收益只是把「崩溃到下次调用」的窗口从几十秒缩到几秒，不值得。`liveness()` 保留 `'L2'` 这个类型位是为了将来可扩展，不为它写代码。
 
 ### 3.4 单例：三重校验 + 原子抢占
 
@@ -215,30 +221,54 @@ type Endpoint = {
 
 为什么必须校验 `nonce`：端口固定后，"旧 endpoint 文件 + 端口被他人占用"会变成新的误判源。Client 必须确认对面是自己那个 Gate，否则宁可报"未运行"，也不能把消息发给陌生进程。
 
-`ensureGate()` 全局幂等：
+`ensureGate()` 的幂等性：
 
 ```ts
 // 任何 Client 想连 Gate，都走这里；不在则尝试拉起
-async function ensureGate(): Promise<Endpoint | null> {
-  const ep = await readEndpoint();
-  if (ep && await pingOk(ep)) return ep;
-
-  // 拉起要加锁 + 冷却，否则 N 个会话同时 up 还是雪崩
-  const got = await tryAcquireSpawnLock();          // 5s 超时的独占锁
-  if (!got) return await waitEndpoint(3000);        // 别人在拉，我等着
-
+export async function ensureGate(): Promise<EnsureResult> {
+  // 1. 意图优先（I7）：用户关了，任何路径都不许拉
   const intent = await readIntent();
-  if (!intent.enabled) throw new GateOff();         // I7：用户关了就不许拉
+  if (!intent.enabled) return { ok: false, reason: 'disabled', … };
 
-  if (Date.now() < intent.cooldownUntil) return null;   // 冷却期内不重试
-  try {
-    await spawnDetached();                          // 见 §3.3 的级别选择
-    return await waitEndpoint(5000);
-  } catch { await bumpCooldown(30_000); return null; }  // 失败后 30s 内不再试
+  // 2. 冷却期：上次拉起失败后静默，避免「失败—重试—再失败」拖垮机器
+  if (intent.cooldownUntil > Date.now()) return { ok: false, reason: 'cooldown', … };
+
+  // 3. 已经在跑？直接返回，多数调用走这条，零 spawn
+  const ep = await readEndpoint();
+  if (ep && (await pingGate(ep)).alive) return { ok: true, endpoint: ep, spawned: false };
+
+  // 4. 拉起。**这里不加锁**——互斥在 Gate 内部（§3.4）
+  const pid = spawnDetached().pid;
+
+  // 5. 等它真的能应答（8s 上限），只认 ping 的 nonce
+  const ready = await waitReady(8000);
+  if (!ready) { await bumpCooldown(60_000); return { ok: false, reason: 'not-ready', … }; }
+  return { ok: true, endpoint: ready, spawned: true };
 }
 ```
 
-要点：**冷却 + 锁 + 意图三件事，缺一个就会出现 v1 那种反复拉起。**
+**这里刻意不加"拉起锁"，与早先设计不同。** 原因是加了反而错了：
+
+- 拉起锁要放在共享目录里，它自身就变成了第二个单例问题（锁谁清、陈旧怎么判）
+- 真正的互斥在 Gate 里：`open(lock,'wx')` 原子创建，**N 个进程同时拉起也只有 1 个能 listen**
+- 输的那些进程不会白等：它们在第 5 步轮询 endpoint，赢家写好后立刻返回 `spawned: true/false` 都算成功
+
+所以并发拉起的最坏结果是「多 spawn 了几下、多退出了几个进程」，而不是 v1 那种「多个 Gate 各自 listen 在随机端口上」。
+
+`spawnDetached` 三个细节都不能省：
+
+```ts
+spawn(process.execPath, ['--experimental-strip-types', entry, 'serve'], {
+  detached: true,                    // CLI 退出后 Gate 继续活
+  stdio: ['ignore', logFd, logFd],    // 指向日志文件，不是 inherit（否则 EPIPE 崩 Gate）
+  env: { ...process.env, WBM_HOME: home, WBM_GATE_DAEMON: '1' },
+  windowsHide: true,                 // Windows 不弹黑窗
+}).unref();
+```
+
+**要点：冷却 + 意图 + 复核 nonce，缺一个就会出现 v1 那种反复拉起。**
+
+`waitReady` 只认 `ping` 成功，**不看 pid 存活**：进程活着但 HTTP 没起来（还在重放 journal）和没起是同一种「不可用」。
 
 ### 3.6 显式关闭：声明意图，而不是杀进程
 
@@ -255,15 +285,17 @@ type Intent = {
 
 命令语义（这是设计里最容易做错的地方）：
 
-| 命令 | 动作 | `enabled` | 服务注册 |
-|------|------|-----------|----------|
-| `wbm off` | 优雅停机 | → `false` | 保留 |
-| `wbm on` | 立即启动 | → `true` | 保留 |
-| `wbm service install` | 注册自启 + 启动 | → `true` | 建立 |
-| `wbm service uninstall` | 撤销自启 + 停机 | → `false` | 移除 |
-| `wbm restart` | 停机再起 | 不变 | 不变 |
+| 命令 | 动作 | `enabled` |
+|------|------|-----------|
+| `wbm off` | 优雅停机 | → `false` |
+| `wbm on` | 立即启动 | → `true` |
+| `wbm restart` | 停机再起 | 不变 |
 
-`off` 与 `uninstall` 的区别：`off` 是"这次先停，机制保留"，`uninstall` 是"彻底不要这个自启项"。
+只有三条。**没有 `service install/uninstall`**——那是系统服务方案才需要的命令，随 §3.3 一起删掉了。
+
+`off` 的语义是「声明意图」，不是「杀进程」：写 `enabled=false` 然后走优雅停机。区别在于，`off` 之后**任何**路径（CLI `ensureGate`、钩子、`wbm on` 之外的一切）都不会把它拉回来。这是 I7。
+
+反过来，如果只 `taskkill` 而不写意图，下一个会话调 `status` 就会看到「不在」→ 拉起 → 用户困惑「我明明关了」。v1 就栽在这。
 
 所有停机走**同一路径**（§3.7），不做"有时优雅有时强杀"。
 
@@ -289,10 +321,15 @@ async function shutdown(reason: string): Promise<void> {
 
 ### 3.8 自愈与防止"拉不起来"
 
-- Gate 顶层挂 `uncaughtException` / `unhandledRejection`：记录 + shutdown，不留半死状态
-- 心跳文件 `heartbeat`（每 5s 写一次 `{ts, pid}`），供 guardian（L2）判断
-- guardian 判定"死了"：心跳超过 15s 未更新 **且** `ping` 失败（双条件，避免 Gate 忙时误判）
-- 连续崩溃保护：1 分钟内崩 3 次 → 进入 cooldown 60s，写事件 `gate.crashloop`，`wbm status` 高亮提示
+全部机制只用 Node + 自己的文件，不依赖任何系统机制。
+
+- **顶层兜底**：Gate 挂 `uncaughtException` / `unhandledRejection` → 记录 + shutdown，不留半死状态
+- **崩溃后恢复**：下次 `ensureGate()` 拉起时 `recover()` 重放 journal，把 `working` 状态按 `startedAt + thinkBudget` 与最后心跳重建（§11.2）
+- **心跳文件**：`heartbeat` 每 5s 写一次 `{ts, pid}`，供判活留旁证
+- **判活用「与」条件**：心跳超过 15s 未更新 **且** `ping` 失败，才断言死了。只看心跳会把 GC 抖动的 Gate 误判成死的；只看 ping 会把「端口在但正在重放 journal」误判成活的
+- **连续崩溃保护**：1 分钟内崩 3 次 → cooldown 60s + 写 `gate.crashloop` 事件，`wbm status` 高亮提示
+
+心跳文件不参与任何决策，只用于 `doctor` 与人工排障。**判活的唯一权威仍是 `ping` 的 `nonce`**——心跳是旁证，不是依据。这条界限要守住，否则会滑向「心跳新鲜就当活着」，而那正是 v1 误判的另一种形式。
 
 ---
 
@@ -775,7 +812,7 @@ function advise(session: Session, msg: Message, rules: Rule[]): Advice;
 | shutdown | 8s | 强制 exit(1) |
 | 钩子注入 | 1.5s | 放弃本轮注入，返回 0（不阻塞会话） |
 | 单例锁获取 | 5s | 放弃，认为别人在拉 |
-| service 注册命令 | 20s | 报错并回滚 |
+| `ensureGate` 拉起后等就绪 | 8s | 判 `not-ready`，写 cooldown 60s |
 
 **静态检查进 CI**：AST 扫描 `src/` 下所有 `await`、`setTimeout`、`fetch`、`sleep`、`wait`，缺少显式 timeout 参数即失败。这是 I3 的机器保证，不靠自觉。
 
@@ -819,7 +856,7 @@ normal ──► degraded ──► read-only
 `ask.pending`（需要人看）`ask.started`（已认领，转 working）`ask.beat`（心跳顺延）`ask.escalated`（主动交人工）`ask.auto`（规则当场裁掉）`ask.answered` `ask.fallback` `ask.halt` `ask.overridden` `ask.heartbeat-exhausted`（顺延到顶，异常信号）
 
 ### 6.6 存储与运维
-`store.compacted` `store.degraded` `store.corrupt-recovered` `doctor.report` `service.installed` `service.removed`
+`store.compacted` `store.degraded` `store.corrupt-recovered` `doctor.report`
 
 **事件是审计真相。** 任何时候 `wbm replay --since <ts>` 能还原"谁在什么时候做了什么决定"。这也是排查"进程为什么消失了"的唯一可靠手段——v1 只能靠 `daemon.log` 里几行 listening 猜。
 
@@ -885,7 +922,6 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
   wbm on | off | restart           启停（off 写 intent.enabled=false）
   wbm status [--json]              含当前常驻级别、降级提示
   wbm doctor                       自检：端口/锁/journal/权限/级别
-  wbm service install|uninstall|status
   wbm logs [--follow] [--since]
 
 会话
@@ -926,8 +962,16 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 运维
   wbm replay --since <ts> [--type <t>]
   wbm export --out <file>
-  wbm gc [--keep-days 7]
-  wbm panel [--port 48732]
+  wbm gc [--keep-days 7] [--apply]
+                                   清理旧 journal。**默认只统计不删**（§11.2）
+                                   --apply 才真删；没有快照时一条都不删
+  wbm panel [--port 48732]         起 Web 面板（§10）。常驻，Ctrl-C 退出
+                                   与 Gate 分端口，不在关键路径上
+
+钩子（§9.2）
+  wbm hook install                 打印可直接粘贴的 settings.json 片段（**不替你改**）
+  wbm hook status                  看当前会话的续轮预算、空闲轮数、已见待办
+  wbm hook run --event <e> --stdin 手工执行一次（排障用，读 stdin 的 JSON）
 ```
 
 `ask` 的返回值契约（决定调用方怎么写）：
@@ -1005,8 +1049,39 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 
 | 钩子 | 时机 | 执行什么 | 上限 |
 |------|------|----------|------|
-| `Stop` | 每轮结束 | `wbm inbox --peek --json`，有待办则 `exit 2` 注入摘要让会话继续 | 1.5s，超时即返回 0 |
-| `UserPromptSubmit` | 用户发言前 | 判断"提示词是否要求接管"，是则 `wbm claim` 并注入租约上下文 | 1.5s |
+| `Stop` | 每轮结束 | `POST /inbox`，有待办则 `exit 2` 注入摘要让会话继续 | 1.5s，超时即返回 0 |
+| `UserPromptSubmit` | 用户发言前 | 判断"提示词是否要求接管"，是则 `claim` 并注入租约上下文 | 1.5s |
+
+#### 三道保险，一道都不能省
+
+`exit 2` 是唯一能让会话"不结束"的原生机制，也是唯一能让会话**永不结束**的机制。所以续轮不是无条件的：
+
+| 闸门 | 阈值 | 为什么 |
+|------|------|--------|
+| **预算** | 最多 12 轮 | 硬上限。到顶就放手，让会话正常结束 |
+| **空闲** | 连续 3 轮待办集合没变 | Manager 拿着活却没往前推（卡在某个工具上、或在等用户），再续只是空转 |
+| **超时** | 单次钩子 1.5s | 钩子是同步阻塞的，它慢会话就慢。超时即当没这回事 |
+
+用「集合没变」而不是「多久没动」，是因为时间判断必然在某一侧出错——会话一轮可能几秒也可能几分钟。而「同一批 id 连续出现」是**无关于速度**的事实。
+
+两个计数都在 `hook-state.json`，按 `sessionId` 分片：换了 Manager 就是新的预算。不分片的话，新上任的 Manager 会继承上一个会话用剩的额度，可能一轮都没有。
+
+**状态归零也有讲究**：待办清空时必须归零，否则下次 Manager 上任直接撞上 "budget-exhausted"，还以为自己没额度。
+
+#### 钩子绝不能把自己的失败变成用户的报错
+
+整个 `runHook` 的每条路径都以 `exit 0` 收场，只有「确实要注入」才是 `exit 2`。stdin 不是 JSON、Gate 不在、HTTP 超时、内部异常——全部安静放过。一次偶发的文件读失败不该让会话莫名卡住。
+
+同理，**Gate 不在时钩子不等待**：`ensureGate` 要等 8s 就绪，远超预算。钩子只负责「踢一脚」——spawn 出去就不管，本轮返回"不在"，下一轮自然用上。钩子是加速器，不是前提。
+
+#### 多会话隔离：`me` 文件必须按会话分
+
+同一台机器上同时有多个 Agent 会话，这正是要解决的场景，不是边缘情况。如果共用一份 `me`，B 的 `join` 会覆盖 A 的 token，A 下一次写操作就莫名其妙「不是 Manager 了」。
+
+所以路径是 `home/sessions/<安全化的 session_id>`，无 session key 时才用 `home/me`（命令行手工用的单会话模式）。
+
+- **不能是 `home/me/<key>`**：那会让 `home/me` 变成目录，而单会话模式需要它是文件，两种形态争同一路径，结果是「先跑过钩子，之后 `wbm whoami` 报 EISDIR」
+- **session_id 必须安全化**：它来自外部输入，可能含 `/`、`..`，直接拼路径就是路径穿越。只保留 `[A-Za-z0-9_-]`，截断到 64 字符
 
 `Stop` 钩子的注入内容必须包含**队列深度与建议动作**，让 Manager 一轮就能决定扇出规模：
 
@@ -1030,9 +1105,9 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 
 **② 已转人工的条目不混在待办里。** `inbox` 默认只返回 `pending`/`working`，`escalated` 的单独一行汇总说明。否则 Manager 每轮都会看到它们、每轮都要判断一次"这条要不要我管"，纯属浪费轮次。
 
-`exit 2` 是唯一让会话"不结束"的原生机制，用它实现"Manager 留任"——但必须配合**预算**（最多续 N 轮）与**空闲检测**（连续 M 轮无新消息就停），否则会话永不退出。
+**无钩子时的降级**：用户拒绝安装钩子（或平台不支持），则 Manager 无法被唤醒，所有 ask 走 deadline 兜底。此时 `wbm status` / SKILL.md 必须显式标注"钩子未安装：Manager 不会主动接活，只能依赖兜底"。不假装正常。
 
-**无钩子时的降级**：用户拒绝安装钩子（或平台不支持），则 Manager 无法被唤醒，所有 ask 走 deadline 兜底。此时 `wbm status` 必须显式标注"钩子未安装：Manager 不会主动接活，只能依赖兜底"。不假装正常。
+**安装方式：打印配置，不替你改。** `wbm hook install` 输出可直接粘贴的 JSON 片段，但**不写** `settings.json`——那是宿主的配置，不是插件的数据目录。跨过这条线就又是一次「越界」。
 
 ### 9.3 自然语言 → 命令 的映射（示例）
 
@@ -1042,23 +1117,76 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 | "帮我问问 B 那个接口好了没" | `wbm ask "接口好了没" --to <B>` |
 | "现在都有什么事" | `wbm inbox` |
 | "别跑了" | `wbm off` |
-| "开机别自启了" | `wbm service uninstall` |
+| "开机别自启了" | `wbm off`（本就没有自启项，`off` 就是永久的） |
 
 ---
 
 ## 10. Web 面板
 
-只读为主，单页，零构建（原生 HTML + fetch + SSE）。
+只读为主，单页，零构建（原生 HTML + fetch + SSE）。`wbm panel [--port 48732]` 起，与 Gate 分端口。
 
-四个视图：
-1. **流程图**：会话节点 + 消息流向，实时（SSE）
-2. **队列**：pending / 超时逼近的 ask，倒计时可视
-3. **事件流**：journal 时间线，可过滤
-4. **状态**：常驻级别、降级标记、崩溃历史
+**三个视图**（早期设计写过"四个"，其中"流程图"没做——会话只有几个节点时，一张表的
+信息密度更高，画图反而更难读。少一个视图不是欠账，是砍掉了不划算的东西）：
 
-写操作仅两个：`answer`（人工裁决）、`claim`（接管）。其余全走 CLI。
+1. **状态**：常驻级别与 `levelNote`、Manager 租约剩余、队列计数、会话列表
+2. **队列**：pending / working / escalated，附剩余时限
+3. **事件流**：journal 时间线（SSE 直通 Gate，见下）
 
-面板不是依赖：Gate 挂了面板一起挂，不影响 CLI 的降级行为。
+写操作**仅一个**：`answer`（人工裁决）。早期设计还写了 `claim`（接管），实现里没做——
+接管需要写租约，而面板不持有会话身份，硬做就得让面板变成一个"假会话"，
+反而把身份模型搅浑。接管仍走 `wbm claim`。
+
+### 10.1 三条硬约束
+
+1. **只读**。除了 `answer`，面板不改任何状态。这不是洁癖：两个控制面必然产生
+   「我到底在哪个界面点的」这类排查成本，而收益只是一个按钮的便利。
+2. **不是依赖**。面板进程挂了，CLI 的一切照旧。所以这里没有保活、没有崩溃重启、
+   没有「面板不在就降级」的逻辑——它本来就不在关键路径上。
+3. **不引入构建**。单页原生 HTML + fetch + SSE，没有 bundler、没有 npm 依赖。
+
+### 10.2 事件流：转发，但要做两件事
+
+面板把 Gate 的 `/events`（SSE）搬给浏览器，**不重建**。自己攒一份事件列表要处理
+断线重连、快照追赶、seq 空洞、背压——这四件 Gate 已经做对了，面板再实现一遍
+只会多一处可能错的地方。
+
+但「原样搬」有两个必须处理的细节，都在实现时踩到：
+
+**① 不能给上游设 `timeout`。** SSE 是长连接，空闲时 Gate 只发 `: ping` 保活，
+可以几分钟没有业务事件。`timeout` 计的是 socket 静默时间，于是空闲 5 秒就被判超时、
+销毁连接——面板右上角一直显示「事件流断开，正在重连…」。
+实测：经面板的连接 **5.09s** 被切断，直连 Gate 能撑满 7s。
+
+正确写法是 `socket.setTimeout` 只在**等响应头**这段窗口里生效，拿到响应头立刻
+`setTimeout(0)` 撤掉。注意 `http.request` 没有 `headersTimeout` 选项
+（那是 Server 的），客户端侧只能是这个写法。
+
+**② 租约 token 必须脱敏。** `manager.claim` 事件里带明文 token，它足以冒充
+Manager 作出裁决。journal 是本机文件，写进去可以接受；但面板是给人看的、
+可能被投屏或截图，把 token 摆在事件流里是不必要的暴露。
+
+做法是对 `data:` 行做**逐行**替换（`"token":"..."` → `"token":"***"`），
+不重组 SSE 帧结构：帧边界、多行 data、事件 id 全不受影响。
+逐行替换比「解析再序列化」安全得多。
+
+三个必须处理的边界：
+
+| 边界 | 不处理的后果 | 处理方式 |
+|---|---|---|
+| Gate 连不上 | 浏览器挂着一个死连接 | 立刻 502 结束响应 |
+| 浏览器先断 | Gate 侧留一堆僵尸订阅 | `req.on('close')` 里销毁上游 |
+| 上游中途断 | 面板自己攒出半个流 | 结束响应，让 EventSource 自己重连 |
+
+### 10.3 一个容易漏的点：常驻命令不能被杀
+
+`bin/wbm.ts` 原本无条件 `process.exit(code)`。而 `wbm panel` 起了一个监听端口的
+server，它靠事件循环活着——于是「面板已启动」刚打印完，进程就死了，端口一起关了。
+用户看到一句成功提示和一个连不上的地址，没有任何报错。
+
+现在 `CmdResult.keepAlive` 显式标记「这条命令接管了进程生命周期」，
+入口层见到它只设退出码、不调用 `exit`，由 Ctrl-C / SIGTERM 结束。
+SIGINT 处理里先 `server.close()` 再退出，否则 SSE 连接会吊着，
+浏览器那边要等自己超时才显示断开。
 
 ---
 
@@ -1069,14 +1197,18 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 ```
 ~/.wbm/
   journal/
-    000001.jsonl        # 每行一个事件，含 seq
-    000002.jsonl        # 超过 8MB 轮转
+    journal-000001.jsonl            # 每行一个事件，含 seq
+    journal-000002.jsonl            # 超过 8MB 轮转
+    journal-000002.<ts>.jsonl       # 轮转时旧段改名留档（不删）
   snapshot.json         # 周期快照（压缩后的状态投影）
   endpoint.json
   intent.json           # enabled / cooldownUntil
   lock                  # 单例锁
   heartbeat
+  starts.json           # 崩溃/启动历史（§3）
   policy.json
+  sessions/<key>        # 多会话各自的 token（§9.2）
+  me                    # 单会话模式的身份文件
 ```
 
 写入策略：
@@ -1087,7 +1219,47 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 
 不用 SQLite：`node:sqlite` 在 Node 22 仍是 experimental，`better-sqlite3` 需原生编译，与"零依赖单文件分发"冲突。JSONL + 快照在这个数据量级（万级事件/天）完全够用，且**人类可读**、可直接 `grep`——排障价值远高于查询性能。
 
-### 11.2 启动恢复
+### 11.2 垃圾回收（`wbm gc`）
+
+journal 是**唯一的审计真相**。删多了，就再也回答不了「这个决定是谁做的、什么时候做的」——
+而这正是这套系统存在的理由之一。所以 gc 的三条硬规则优先于一切性能考虑：
+
+| # | 规则 | 违反后的后果 |
+|---|---|---|
+| 1 | **没有快照就一条都不删** | journal 是全量真相，删掉等于丢失状态，下次恢复出来是错的 |
+| 2 | **含等待中消息所涉事件的段一律保留** | 一条 pending 的 ask 引用的 `msg.created` 可能在几十段之前，删了它恢复时消息就"凭空消失" |
+| 3 | **默认不动手**，`--apply` 才真删 | 「删掉之后才发现需要它」不可逆 |
+
+**按段删，不按行删。** 按行删要重写文件，中途崩了就得到半个 journal——那是数据损坏，
+比磁盘占用严重得多。按段删只是 unlink 整个文件，原子且可重试。
+
+#### 实现时踩到的三个坑
+
+这一节保留下来，因为它们都属于「不报错、只在某天悄悄丢数据」的类型：
+
+**① 段号解析必须认真实命名。** 文件是 `journal-000001.jsonl`，轮转留档是
+`journal-000002.<ts>.jsonl`。早期按「开头的数字」解析，留档全部解析成 0，
+排序就乱了——而「最后一段永不删」这条保护**依赖排序正确**。排错了会删掉最新数据。
+现在 `segNo()` 认 `journal-` 前缀，且同号时让无时间戳的当前段排在最后。
+
+**② 保护下界不能靠扫文件猜。** 早期实现用正则扫最后一段找 `"status":"pending"`。
+但 journal 里存的是**事件**，事件里没有 status 字段——状态是从 `msg.created`、
+`ask.answered` 这些事件**投影**出来的。正则恒不命中，于是恒返回 0，
+等于规则 2 从来没生效过。
+
+**③ 算保护下界时不能信任快照。** 改成「快照 + 重放尾部」后仍然错过一次：
+快照里恰好没有那条 pending 消息，于是保护下界算成 0，活数据被删了。
+快照落后是**常态**（它是定期打的），损坏也可能发生。
+所以 gc **始终全量重放 journal**，`snapshot` 参数只用于确认「确实有快照」。
+gc 是低频手动操作，多花的那点时间完全不值得拿数据去换。
+
+#### 输出要说明「为什么没删」
+
+没有快照时，`gc` 不能只列一堆「保留」——用户会以为 gc 坏了，或者去改 `--keep-days`
+（而真正的原因在别处）。所以 `GcReport.blockedBy === 'no-snapshot'` 时，
+输出直接写明「先让 Gate 跑一段时间，它会自动打快照」。
+
+### 11.3 启动恢复
 
 ```
 1. 读 snapshot.json（若有）→ 得到 seq=N 的投影
@@ -1109,48 +1281,83 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 wbm/
   package.json
   tsconfig.json
+  SKILL.md              # 自然语言驱动入口（§9.1）
   src/
     core/
-      types.ts        # Message / Resolution / Lease / Intent
-      ids.ts          # 单调 seq + 随机后缀
-      clock.ts        # 单调时钟 + 墙钟分离
-      invariants.ts   # I1-I8 的断言函数（运行时可开关）
+      types.ts          # Message / Resolution / Lease / Intent
+      ids.ts            # 单调 seq + 随机后缀
+      clock.ts          # 单调时钟 + 墙钟分离
+      timing.ts         # §5.5 时限模型（纯函数）
+      state.ts          # 状态迁移纯函数（start/beat/reply/escalate）
+      invariants.ts     # I1-I8 的断言函数（运行时可开关）
+      atomic.ts         # writeFileAtomic（同路径串行 + 唯一临时名）
+      paths.ts          # home 下所有路径的唯一构造点
     store/
-      journal.ts      # append + 批量 fsync + 轮转
+      journal.ts        # append + 批量 fsync + 轮转
       snapshot.ts
-      projection.ts   # 内存状态机，所有变更经此
-      recovery.ts     # §11.2
+      projection.ts     # 内存状态机，所有变更经此
+      gc.ts             # §11.2 垃圾回收（三条硬规则）
+      recovery.ts       # §11.3
     gate/
-      server.ts       # HTTP 路由
-      singleton.ts    # §3.4 锁
-      lifecycle.ts    # 启动/停机/自愈
-      router.ts       # §5.1
-      fallback.ts     # §5.2 兜底树
-      timers.ts       # deadline 管理（唯一 timer 来源）
-      lease.ts        # §4.3
-      policy.ts       # §5.6 纯函数
+      server.ts         # HTTP 路由
+      singleton.ts      # §3.4 锁
+      lifecycle.ts      # 启动/停机/自愈
+      liveness.ts       # §3.3 常驻自述（纯函数，无 IO）
+      endpoint.ts       # §3.5 endpoint 文件
+      ports.ts          # 固定端口 + 递增探测
+      intent.ts         # §3.6 intent.json
+      ops.ts            # 业务操作（send/ask/start/beat/escalate/reply/adjudicate）
+      router.ts         # §5.1
+      policy.ts         # §5.6 纯函数
+      timers.ts         # deadline 管理（唯一 timer 来源）
       sse.ts
-    service/
-      index.ts        # 三级选择
-      win32.ts darwin.ts linux.ts
+      store.ts          # Gate 内的 store 装配
+      runtime.ts        # 装配 + 生命周期 + 心跳文件
     client/
-      ipc.ts          # 带 timeout 的 HTTP 封装
-      ensure.ts       # §3.5 幂等拉起
-      cli.ts
-    hooks/
-      stop.ts
-      prompt.ts
+      http.ts           # 带 timeout 的 HTTP 封装
+      ensure.ts         # §3.5 惰性拉起
+    cli/
+      index.ts          # 命令路由
+      args.ts           # 参数解析
+      commands.ts       # 各命令实现
+      me.ts             # 当前会话身份（WBM_SESSION）
+      straw.ts          # 轻量文本渲染
+    hook/
+      main.ts           # §9.2 Stop / UserPromptSubmit 钩子主体
+      budget.ts         # §9.2 续轮预算与空闲闸门（纯函数）
+      inspect.ts        # 钩子状态读取（wbm hook status 用）
     panel/
-      index.html
-    doctor.ts
-  bin/wbm.mjs         # esbuild 产物，单文件，Node ≥ 20
+      serve.ts          # §10 面板服务端（只读代理 + SSE 转发）
+      index.html        # §10 Web 面板（零构建）
+  bin/
+    wbm.ts              # CLI 入口（常驻命令不 exit，见 §10.3）
+    wbm-gate.ts         # Gate 进程入口
+    wbm-hook.ts         # 钩子入口（任何异常都 exit 0）
+  scripts/
+    bundle.mjs          # 复制源码树成可分发的技能目录（不是打包成单文件）
+    build.mjs
   tests/
 ```
 
-构建：`esbuild src/client/cli.ts --bundle --platform=node --format=esm --outfile=bin/wbm.mjs`
-分发：`bin/wbm.mjs` 一个文件 + `SKILL.md` + `hooks/`，拷进 `~/.workbuddy/skills/wbm/` 即用。无 `node_modules`，无原生编译。
+**注意没有 `service/` 目录。** 这是 §3.3 的直接结果：不碰平台特性，就没有平台相关代码可写。
 
-为什么单一入口而不是多文件：Gate 与 CLI 必须**版本严格一致**（否则协议漂移），打包成同一个文件天然保证；且安装零步骤。
+构建与分发（详见 §16）：**一个目录 + 三个入口**（`bin/wbm.ts` / `bin/wbm-gate.ts` / `bin/wbm-hook.ts`），拷进技能目录即用。无 `node_modules`，无原生编译，无打包步骤。
+
+**为什么不打单文件。** 早先的理由是「Gate 与 CLI 必须版本严格一致，否则协议漂移」。但这个理由不成立，而且代价很大：
+
+1. 手写打包器会引入新的 bug 面（ESM import 提升、循环依赖、具名导出重写），出问题时产物已经不可读
+2. esbuild 要装依赖，与「零依赖分发」冲突；把二进制放仓库又要分平台，几十 MB
+3. **版本一致有更简单的保证**：三个入口本来就是同一份 `src/` 的三个视角。只要它们在同一个目录里，就不存在漂移。物理位置一致比文件数量更本质
+
+`scripts/bundle.mjs` 做的是复制源码树（丢 tests / docs），不是编译。
+
+源码原样分发（`--experimental-strip-types` 直接跑 `.ts`）的三条限制，实现时必须避开：
+
+- 不支持参数属性（`constructor(private x: T)`）
+- 不支持 `interface` 与其他类型的联合声明
+- 不作用于 `.mjs`
+
+这三条不构成障碍——上面的写法我们本来就不需要。
 
 ---
 
@@ -1178,15 +1385,15 @@ wbm/
 8. 离线目标的 ask → store-only，发送方立即 ack
 9. 双重兜底不重复：timer 与 shutdown 同时触发，只产生一个 resolution
 
-**常驻专项（本轮重点）**
-10. 连续 20 次 `ensureGate` 只产生 1 个进程
-11. 杀 Gate 后 L1 在 60s 内重启；L2 在 20s 内重启
-12. `off` 之后任何路径都不拉起（钩子/ensure/service 各测一次）
-13. `service uninstall` 后重启机器不再自启
+**常驻专项**
+10. 连续 20 次 `ensureGate` 只产生 1 个 Gate（互斥在锁，不在调用方）
+11. 杀 Gate 后下一次调用在 2s 内恢复服务（惰性拉起）
+12. `off` 之后任何路径都不拉起（钩子 / `ensureGate` / `status` 各测一次）
+13. 崩溃循环 → 60s cooldown + `gate.crashloop` 事件
 14. 端口被占用 → 递增探测成功，endpoint 更新，旧 Client 自动跟随
 15. 陈旧锁（pid 已死）能被抢占；活锁不被抢占
 16. pid 复用攻击：伪造 pid 存在的锁 → 判为死（nonce 校验拦住）
-17. 崩溃循环 → 60s cooldown + `gate.crashloop` 事件
+17. `liveness()` 是纯函数，不读任何文件；伪造残留状态不改变级别
 
 **事件流专项**
 18. 每个事件有唯一递增 seq
@@ -1251,6 +1458,33 @@ wbm/
 61. shutdown 超过 8s 强制退出
 62. journal fsync 卡住 → 降级但服务继续
 
+**钩子专项（§9.2）**
+63. 预算：连续续轮 12 次后必放手，第 13 轮 `continue: false`
+64. 空闲：连续 3 轮待办集合没变 → 判定卡住放手（用"集合没变"而非"多久没动"）
+65. 待办清空后预算归零——换一个 Manager 不该继承上一个的已耗额度
+66. 钩子预算状态按 `sessionId` 分片；换会话视为全新
+67. `session_id` 含 `../` 等路径穿越字符时不逃出 home
+68. 钩子的**每一条**异常路径都以 `exit 0` 收场，只有真要注入才 `exit 2`
+69. 钩子不等 Gate 就绪（`ensureGate` 要 8s，超钩子预算）——只 fire-and-forget 踢一脚
+70. 钩子全程只在 home 里写字，不碰别处
+71. 注入文本里的最早一条若剩余 ≤120s，必须显式提醒（`<` 会漏掉临界点）
+
+**运维专项（§10、§11.2）**
+72. 段号解析认 `journal-000001.jsonl` 与 `journal-000002.<ts>.jsonl`
+73. 没有快照 → 一条都不删，且 `blockedBy='no-snapshot'`、理由说对
+74. 含等待中消息的段一律保留（保护下界来自**全量重放**，不是猜）
+75. 快照落后/损坏时仍能从 journal 发现 pending（不迷信快照）
+76. 不带 `--apply` → 只统计，磁盘上一个文件都不少
+77. 最后一段永不删；轮转留档与当前段同号时当前段仍算"最后"
+78. 段里有半行（崩溃残留）不影响 seq 解析
+79. 面板只读：GET 各接口后 journal 事件数不变；写操作只有 `answer`
+80. 面板端口被占用 → 明确失败；Gate 不在 → `ok:false` 而不是挂住
+81. 面板的常驻命令不能被入口层 `exit` 掉（`keepAlive` 契约）
+82. SSE 转发是长连接：静默超过 5s 不能被切断（不能给上游设 `timeout`）
+83. 事件流里的租约 token 被脱敏，且 SSE 帧结构不被破坏
+84. `writeFileAtomic` 失败时清理临时文件，不在用户目录留 `.tmp-*`
+85. 重试退避定时器**不能 unref**——否则进程可能提前退出，写入静默丢失
+
 ---
 
 ## 14. 落地顺序
@@ -1265,9 +1499,9 @@ wbm/
 | **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-36 全绿（时限模型专项）；测试 56-60 全绿（ask 契约）；双会话手动走通 |
 | **M4.5** | 状态推进 + 心跳 + escalate（`start` / `beat` / `escalate`） | 测试 37-51 全绿（心跳 + critical 出口专项） |
 | **M5** | 扇出裁决 `adjudicate --batch` + `reply --batch` | 测试 24-31 全绿（扇出专项） |
-| **M6** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
-| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 52 全绿 |
-| **M8** | Web 面板 + doctor + gc | 排障一条命令定位 |
+| **M6** | 常驻边界：`liveness` 自述 + 心跳文件 + 边界守护测试 | 测试 10-17 全绿；静态扫描确认源码不含任何平台命令 |
+| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 52、63-71 全绿 |
+| **M8** | Web 面板 + doctor + gc + 打包分发 | 测试 72-85 全绿；排障一条命令定位；打包产物拷进技能目录后开箱可用 |
 
 四条排序理由，都是踩过的坑：
 
@@ -1280,8 +1514,8 @@ wbm/
 
 ## 15. 已知风险与取舍
 
-1. **L1 在 Windows 计划任务下能否在用户未登录时运行** → 默认 `ONLOGON`（登录后起），不追求"未登录也在"。`ONSTART` 需要管理员，不做。
-2. **固定端口有冲突风险** → 递增探测覆盖；endpoint 文件让 Client 总能找到。
+1. **机器刚启动时 Gate 不在** → 有意接受（§3.3）。影响窗口内没有会话在跑，也就没有消息会丢；消息是落盘的，离线目标走 store-only。
+2. **固定端口有冲突风险** → 递增探测覆盖 20 个端口；endpoint 文件让 Client 总能找到。
 3. **停止会话的代价** → Stop 钩子的 `exit 2` 会让会话多轮，可能消耗额度。用预算 + 空闲检测限制，且**默认关闭**，只在用户明确要求"你一直管着"时启用。
 4. **不追求强一致** → 单机场景，最终一致 + 幂等足够。不做分布式共识。
 5. **面板是便利不是依赖** → 面板挂了不影响核心流程。
@@ -1292,9 +1526,9 @@ wbm/
 
 | 维度 | 旧 | 新 |
 |------|----|----|
-| 常驻 | 裸进程 + 随机端口 | 服务化托管 + 固定端口 + 单例 |
+| 常驻 | 裸进程 + 随机端口 | 惰性拉起 + 固定端口 + 单例锁（不碰系统） |
 | 关闭 | `taskkill` | 意图持久化 `intent.enabled` |
-| 拉起者 | 每个 Client 各自 `up` | 只有 Supervisor；Client 仅惰性 ensure（带锁+冷却） |
+| 拉起者 | 每个 Client 各自 `up`，无互斥 → 雪崩 | 每个 Client 都可惰性 ensure，互斥在 Gate 的原子锁里 |
 | 持久化 | 全量 JSON 重写 | append-only journal + 快照 |
 | 身份 | epoch（公开，可抄） | epoch + 私密 token |
 | 兜底 | 不存在 | 决策树 + 四类 resolution |

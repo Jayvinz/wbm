@@ -260,11 +260,15 @@ export function sleep(ms: number): Promise<void> {
 /** 判断运行级别，供 status 如实展示（不假装 L3 等于常驻）。 */
 export function describeLevel(level: GateLevel): string {
   switch (level) {
+    // L1/L2 当前不会出现：我们明确不写系统服务。保留分支是为了
+    // 将来若真要引入「会话侧守护钩子」（L2），类型不用改。
     case 'L1':
       return 'L1 服务化（登录自启、崩溃自动重启）';
     case 'L2':
       return 'L2 互保（崩溃自愈，重启机器后需首次触发）';
     case 'L3':
-      return 'L3 惰性（降级：进程不保证常在，建议执行 wbm service install）';
+      // 不写「建议装系统服务」—— 那越过了插件的边界。
+      // 如实说明代价，把要不要更强保障的决定权留给用户。
+      return 'L3 惰性（随用随起：崩溃后下次调用即恢复；机器刚启动时需一次调用才会拉起）';
   }
 }

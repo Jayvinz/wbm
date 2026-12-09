@@ -4,8 +4,8 @@
  * v1 的 down 只是 taskkill：任何自愈逻辑都会把它拉回来，
  * 于是「关不掉」变成玄学问题。这里把意图持久化，所有拉起路径都先读它。
  *
- * I7 意图优先于自愈：enabled=false 时，钩子、ensure、服务管理器
- * 三条路径都不得拉起。
+ * I7 意图优先于自愈：enabled=false 时，钩子、ensure、`wbm on` 以为是
+ * 例外其实不是 —— 除 `wbm on` 显式改意图外，其余路径都不得拉起。
  */
 import { readFile } from 'node:fs/promises';
 import type { Intent } from '../core/types.ts';

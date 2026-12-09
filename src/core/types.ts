@@ -201,7 +201,8 @@ export interface Endpoint {
 /**
  * 用户意图。
  *
- * 关 = 声明意图，不是杀进程。任何自愈/服务管理器/钩子都不得违背 enabled=false。
+ * 关 = 声明意图，不是杀进程。任何自动拉起路径（ensure / 钩子 /
+ * 崩溃重启）都不得违背 enabled=false —— 只有 `wbm on` 能改它。
  */
 export interface Intent {
   enabled: boolean;
@@ -270,8 +271,7 @@ export type EventType =
   | 'store.degraded'
   | 'store.corrupt-recovered'
   | 'doctor.report'
-  | 'service.installed'
-  | 'service.removed';
+  | 'gc.applied';
 
 export interface WbmEvent {
   seq: number;
