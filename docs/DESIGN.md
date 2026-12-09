@@ -330,21 +330,44 @@ type MessageStatus =
   | 'queued'      // 已落盘，未投递
   | 'delivered'   // 已推给接收方（SSE 或游标可取）
   | 'acked'       // 接收方确认收到
+  | 'pending'     // requiresReply 且等待认领，走 queueDeadline
+  | 'working'     // 已被 Manager 认领（start），走 thinkDeadline
+  | 'escalated'   // 已转人工但不终止（escalate），走 escalationDeadline
   | 'resolved'    // 有结论
   | 'expired'     // 过 deadline，且兜底已完成
   | 'revoked';    // 发送方撤回
 ```
 
+`pending` / `working` / `escalated` 是**等待中的三个不同状态**，各有独立 deadline（§5.4）。合并它们会退化成一个时限，等于放弃区分"没人管"和"正在管"。
+
+`resolved` 与 `expired` 都必须有 `resolution`（I2）；`pending`/`working`/`escalated` 三者**没有** `resolution`——这是判断"是否已终结"的可靠依据。
+
 状态机（合法迁移，其余一律拒绝并记 `msg.invalid-transition`）：
 
 ```
-queued ──► delivered ──► acked ──► resolved
-   │            │           │
-   │            └───────────┴──► expired（deadline 到，兜底产生 resolution）
-   └──► revoked（仅 queued 可撤）
+queued ──► delivered ──► acked ──┬──► resolved
+   │                             │
+   │                             └──► pending ──start──► working ──reply──► resolved
+   │                                     │                 │
+   │                                     │                 └──escalate──► escalated
+   │                                     │                                    │
+   │                                     └─queueDeadline 到─► expired        ├─reply──► resolved
+   │                                                    working─thinkDeadline 到─► expired
+   │                                                                           └─humanSla 到─► expired
+   └──► revoked（仅 queued / pending 可撤）
 ```
 
 `expired` 与 `resolved` 的区别：`resolved` 是有人真答了；`expired` 是时间到了兜底。但**两者都必有 resolution**（I2）。
+
+非法迁移举例（必须被拒，不能静默接受）：
+
+| 尝试 | 为什么非法 |
+|------|-----------|
+| `expired → working` | 已终结，不可复活 |
+| `resolved → escalated` | 已有结论，转人工无意义 |
+| `escalated → escalated` | 重复转交，幂等返回而非新建事件 |
+| `pending → resolved`（无 `start`） | 必须先认领，否则无法区分"谁判的" |
+| `revoked → *` | 撤回是终态 |
 
 ### 4.2 Resolution：把"谁的决定"记清楚
 
@@ -540,24 +563,67 @@ Manager 会话收到一批待办（inbox 返回 N 条）
 
 ### 5.4 状态推进与心跳
 
-#### 三态与两段超时
+#### 四态与三段超时
 
 ```
 pending ──start──► working ──reply──► resolved
    │                  │
-   │                  └─beat─► working（刷新心跳，顺延 thinkDeadline）
+   │                  ├─beat─────► working（刷新心跳，顺延 thinkDeadline）
+   │                  │
+   │                  └─escalate─► escalated（转交人工，不终止）
+   │                                   │
+   │                                   ├─human reply──► resolved
+   │                                   └─escalationDeadline 到──► expired（halt）
    │
    └─queueDeadline 到──► expired（fallback）
-                          
+
 working ──thinkDeadline 到 且 心跳超时──► expired（fallback）
 ```
 
-两条 deadline 互不覆盖：
+三条 deadline 互不覆盖：
 
 | 状态 | 计时依据 | 到期的含义 |
 |------|----------|-----------|
 | `pending` | `queueDeadline = createdAt + queueFloor` | 一直没人认领，不必再等 |
 | `working` | `thinkDeadline = startedAt + thinkBudget`，可被心跳顺延 | 认领了但没进展，疑似卡死 |
+| `escalated` | `escalationDeadline = escalatedAt + humanSla` | 已交人工，但人也没答复 |
+
+#### escalated：转交但不终止
+
+`wbm escalate <id> --reason <s>` 不是「停下等人」，而是**把这条挂上人工标签、继续做别的事**。
+
+语义（这是与其他设计的核心差异）：
+
+| 维度 | 行为 |
+|------|------|
+| 发送方 | **仍在等**，但已被告知「已转人工」+ 预期时间，不是静默等待 |
+| Agent | **不等这条**，可以继续处理其他待办、继续正常轮次 |
+| Gate | 保留 `escalated` 状态，不改 `resolution`（还没结论） |
+| 人工 | 在面板/`status` 看到高亮条目，可随时 `reply` |
+| 超时 | `humanSla` 到点后 `halt`，与 `working` 超时的 `halt` 同值 |
+
+状态迁移要点：
+
+1. `escalate` **不产生 `resolution`**，只改 `status` 和记 `ask.escalated` 事件
+2. `escalated` 状态下**心跳无效**（Agent 已经交出去了，不该继续占着）
+3. 人工 `reply` 是唯一正常出口，`kind=reply`
+4. `escalationDeadline` 也可被人工 `beat --as human` 顺延（人在处理但还没结论）
+5. `escalated` 可被 Agent **收回**（`wbm start <id>` 再次认领，回到 `working`），用于"人不在，我自己判了吧"
+
+第 5 条容易被忽略但很实用：转交不等于放弃，Agent 发现人工迟迟不来可以收回自己做决定。这比死等或强行兜底都好。
+
+#### 为什么需要 `humanSla`
+
+`escalated` 不能无限挂着——那会让发送方真的无限等，违反 I2/I3。所以人工侧也有 SLA：
+
+| level | humanSla | 到期的含义 |
+|-------|---------|-----------|
+| `info` | 1800s | 人 30 分钟没理，走 policy 兜底 |
+| `low` | 1200s | 同上 |
+| `high` | 900s | 同上（无规则则保守值） |
+| `critical` | 1800s | `halt`，明确报告"已转人工但仍未确认" |
+
+`humanSla` 比 `thinkBudget` 长得多，因为**人的响应速度天然比 Agent 慢**，用 Agent 的时限要求人不合理。但它仍然是有限的——这是「永不无限等待」在人工路径上的落实。
 
 #### 心跳
 
@@ -594,7 +660,7 @@ thinkDeadline = max(thinkDeadline, now + heartbeat.extension)   // extension 默
 
 **更长时间会诱导错误行为。** 给足 15 分钟，Agent 更可能强行给出一个它并不确定的结论（"总得有个答案"），而在 critical 场景下，一个错的 `continue` 比 `halt` 危险得多。**时限短在这里是保护，不是缺陷。**
 
-#### critical 的升级出口：`escalate_to_human`
+#### critical 的出口：`escalate_to_human`
 
 真正复杂的 critical（要不要回滚生产库、要不要跳过灰度）不该由 Agent 靠延长思考解决。所以提供一条显式路径：
 
@@ -602,22 +668,25 @@ thinkDeadline = max(thinkDeadline, now + heartbeat.extension)   // extension 默
 wbm escalate <id> --reason <s>
 ```
 
-效果：
+**转交但不终止**（详见上节）：状态转 `escalated`，Agent 继续做别的，发送方被告知"已转人工"。不产生 `resolution`。
 
-1. 立即 `resolve(kind='fallback', value='halt', reason='escalated: <s>')`
-2. 记 `ask.escalated` 事件，`wbm status` 与面板高亮
-3. 用**平台原生通知**告知用户（轮次结束时注入 / 面板红条），而不是等 deadline
-4. 后续人工 `reply` 可覆盖（与 halt 同规则）
+三件事各归其位：
 
-这样三件事各归其位：
+| 情况 | 处理 | 耗时 | 结果 |
+|------|------|------|------|
+| 简单 critical | Agent 在 600s 内判完 | 一次思考 | `reply` |
+| 复杂但有把握 | 心跳续命，最多 4×120s | 最长 1080s | `reply` |
+| **没把握 / 要人担责** | `escalate` 转人工，Agent 不等 | 秒级转交 | 人工 `reply`，或 `humanSla` 到 → `halt` |
 
-| 情况 | 处理 | 耗时 |
-|------|------|------|
-| 简单 critical | Agent 在 600s 内判完 | 一次思考 |
-| 复杂但 Agent 有把握 | 心跳续命，最多 4×120s | 最长 1080s |
-| **没把握 / 需要人担责** | `escalate` 立即交人工 | 秒级 |
+关键在第三行：**Agent 能主动承认"这个我不该独自决定"，同时不中断自己的工作。** 这比单纯缩短时限有效——缩短只限制了下限，`escalate` 提供了正确出口且不阻塞。
 
-关键是第三条：**Agent 能主动承认"这个我不该独自决定"，而不是硬撑到超时。** 这比单纯缩短时限有效得多——缩短只限制了下限，`escalate` 提供了正确出口。
+对发送方而言，`escalate` 是**比兜底更好的中间态**：它知道"有人会看"，而不是"系统替我猜了"。回信里明确写：
+
+```jsonc
+{ "ok": true, "status": "escalated",
+  "escalatedAt": 1796805915, "humanSla": 900,
+  "hint": "已转人工，最迟 15 分钟内会有结论；期间可继续处理其他事项" }
+```
 
 #### 为什么不靠"Manager 还活着"来推断
 
@@ -647,7 +716,9 @@ wbm escalate <id> --reason <s>
 | `info` | 600s | 300s | 6 × 60s | policy 裁决 |
 | `low` | 300s | 240s | 6 × 60s | policy 裁决 |
 | `high` | 180s | **300s** | 6 × 60s | policy（无规则则 fallback 保守值） |
-| `critical` | 300s | **600s** | 4 × 120s | `fallback: halt`，或 `escalate` 立即交人工 |
+| `critical` | 300s | **600s** | 4 × 120s | 转 `escalated` 或 `halt` | humanSla 1800s |
+
+`escalated` 状态有独立的 `humanSla`（§5.4），不参与上表的 Agent 侧计时。
 
 **注意 `high` 的两段是反的**：排队上限 180s < 思考预算 300s。这是有意的——宁可让发送方等短一点（没人管就早点兜底），一旦有人接手就给它足够时间把事想清楚。旧设计把两者塞进同一个 180s，等于强迫 Manager 在"刚认领就快超时"的状态下工作。
 
@@ -833,9 +904,11 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
 裁决进度
   wbm start <id>...                声明「我开始处理了」，pending → working
                                    产生 ask.started，从此走 thinkBudget
+                                   也可用于从 escalated 收回（重新认领）
   wbm beat <id> [--progress <s>]  心跳，顺延 thinkDeadline（默认 +60s，上限 6 次）
-  wbm escalate <id> --reason <s>   主动交人工：立即 halt + 通知用户（§5.4）
-                                   用于「这个我不该独自决定」的场景
+                                   --as human 用于顺延 humanSla
+  wbm escalate <id> --reason <s>   转交人工但不终止（§5.4）
+                                   Agent 继续做别的，发送方被告知已转人工
   wbm progress <id> <state>        更新可读进展（不参与计时，只给人看）
 
 消息
@@ -1114,21 +1187,24 @@ wbm/
 43. Gate 重启后从 journal 恢复 `working` 状态，按 `startedAt + thinkBudget` 与最后一次心跳取大
 
 **critical 出口专项（§5.4）**
-44. `escalate` 立即产生 `halt` 结论，不占满 600s（耗时 < 1s）
-45. `escalate` 记 `ask.escalated`，`status` 与面板可见
-46. `escalate` 后的结论可被人工 `reply` 覆盖
-47. `critical` 顺延到顶（4 次）后的兜底值与 `halt` 一致，但 `reason` 可区分（`heartbeat-exhausted` vs `escalated`）
-48. 非 Manager（无有效租约）调用 `escalate` 被拒
+44. `escalate` **不产生 resolution**，只把状态转 `escalated` 并记事件
+45. 发送方收到的回信是 `status: escalated` + `humanSla`，**不是** `resolved`
+46. `escalated` 状态下 Agent 心跳无效（已交出去，不该继续占）
+47. 人工 `reply` 是 `escalated` 的正常出口，`kind=reply`
+48. `humanSla` 到点 → `halt`，`reason` 区分 `human-timeout` 与 `heartbeat-exhausted`
+49. Agent 可从 `escalated` 收回（`start` 再次认领）回到 `working`
+50. `beat --as human` 可顺延 `humanSla`
+51. 非 Manager（无有效租约）调用 `escalate` 被拒
 
 **CLI 通道专项（§7）**
-49. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
-50. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
-51. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
-52. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
+52. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
+53. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
+54. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
+55. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
 
 **收尾**
-53. shutdown 超过 8s 强制退出
-54. journal fsync 卡住 → 降级但服务继续
+56. shutdown 超过 8s 强制退出
+57. journal fsync 卡住 → 降级但服务继续
 
 ---
 
@@ -1142,10 +1218,10 @@ wbm/
 | **M2** | `gate` 单例 + 固定端口 + endpoint + shutdown | 测试 10-17 全绿（常驻专项） |
 | **M3** | 路由 + 兜底树 + policy | 测试 1-9 全绿（兜底专项） |
 | **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-36 全绿（时限模型专项）；双会话手动走通 |
-| **M4.5** | 状态推进 + 心跳 + escalate（`start` / `beat` / `escalate`） | 测试 37-48 全绿（心跳 + critical 出口专项） |
+| **M4.5** | 状态推进 + 心跳 + escalate（`start` / `beat` / `escalate`） | 测试 37-51 全绿（心跳 + critical 出口专项） |
 | **M5** | 扇出裁决 `adjudicate --batch` + `reply --batch` | 测试 24-31 全绿（扇出专项） |
 | **M6** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
-| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 49 全绿 |
+| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 52 全绿 |
 | **M8** | Web 面板 + doctor + gc | 排障一条命令定位 |
 
 四条排序理由，都是踩过的坑：
@@ -1179,6 +1255,6 @@ wbm/
 | 兜底 | 不存在 | 决策树 + 四类 resolution |
 | 超时 | 部分缺失 | 全链路有界 + CI 静态检查 |
 | **裁决** | **Manager 逐条串行，必超时** | **子代理扇出，并发有上限，最坏耗时可算** |
-| **裁决状态** | **只有一个 deadline，认领后必然时间不够** | **pending/working 两段计时 + 心跳顺延，真决策有 300s** |
+| **裁决状态** | **只有一个 deadline，认领后必然时间不够** | **pending/working/escalated 三段计时 + 心跳顺延** |
 | **通信通道** | Python 钩子各自直连 | **统一 CLI，钩子与正常收发共用一条路径** |
 | 通信 | 存在 P2P 痕迹 | 唯一中枢，代码里没有 P2P 路径 |
