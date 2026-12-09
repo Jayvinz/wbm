@@ -38,6 +38,7 @@ SOURCES = [
     "events.py",
     "a2a.py",
     "panel.py",
+    "deploy.py",
     "SKILL.md",
     "README.md",
     "hooks/wbm_hook.py",

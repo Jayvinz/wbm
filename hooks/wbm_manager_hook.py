@@ -93,15 +93,21 @@ def build_context(view: dict) -> str:
     for it in items[:MAX_ITEMS]:
         adv = it.get("advice") or {}
         sug = adv.get("suggested")
+        conf = adv.get("confidence")
         hint = {"continue": "建议放行", "stop": "建议终止",
                 "escalate": "建议升级"}.get(sug)
         if sug is None:
             hint = "critical，无自动建议，需你自己判断后果"
+        elif conf == "fallback":
+            # 兜底建议和"规则命中"的可信度差得远：前者只是"没命中任何规则，
+            # 按默认继续"，不等于有人验证过这个操作安全。必须让 Manager 看得出区别，
+            # 否则它会把默认值当成结论照抄。
+            hint += "（无规则命中，仅为默认）"
         line = (f"- {it['ask_id']} [{it.get('level','info')}] "
                 f"{it.get('session_name')}: {it.get('question')}")
         if hint:
             line += f"  ← {hint}"
-        if adv.get("reason") and adv.get("confidence") == "rule":
+        if adv.get("reason") and conf == "rule":
             line += f"（依据：{adv['reason']}）"
         if it.get("options"):
             line += f" 候选={it['options']}"
