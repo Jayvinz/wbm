@@ -405,13 +405,24 @@ async function loadStatus() {
     d = await getJson('/api/status');
   } catch {
     setConn(false, '面板与 Gate 失联');
+    markStale();
     return;
   }
   if (!d || !d.ok) {
     setConn(false, 'Gate 无响应');
+    markStale();
     return;
   }
   setConn(true, '已连接');
+
+  // 连接恢复时把 markStale 留下的灰位还原，否则一次断线会让胶囊永久变淡
+  for (const id of ['tQueue', 'tLevel']) {
+    const el = $(id);
+    if (el) {
+      el.style.opacity = '';
+      el.title = '';
+    }
+  }
 
   const g = d.gate ?? {};
   const q = d.queue ?? {};
@@ -462,6 +473,36 @@ async function loadStatus() {
 function setConn(ok, text) {
   $('conn').textContent = text;
   $('conn').style.color = ok ? 'var(--fg-dim)' : 'var(--bad)';
+}
+
+/**
+ * Gate 不可达时，把顶部的实体状态一起打成"未知"。
+ *
+ * 为什么必须做：顶栏那几个胶囊（Gate / Manager / 级别）是 **上一次** 成功
+ * 请求的结果，`loadStatus` 一旦提前 return 就不再更新它们。
+ * 结果是 Gate 已经死了，右上角写着「事件流断开，正在重连…」，
+ * 而左边那个绿点还理直气壮地显示「Gate normal」——
+ * 同一屏上两个互相矛盾的状态，用户只能猜哪个是真的。
+ *
+ * 实测就是这样发现的（GUI 测试 G5 的截图）。连接状态和数据状态必须同源，
+ * 否则"看起来还在跑"比"明确报错"更危险。
+ */
+function markStale() {
+  $('dGate').className = 'dot off';
+  $('tGate').textContent = 'Gate 未知';
+  $('dMgr').className = 'dot off';
+  $('tMgr').textContent = 'Manager 未知';
+  $('conn').style.color = 'var(--bad)';
+
+  // 数字类胶囊也要标出来：它们是**上次**读到的值，现在不成立了。
+  // 只改文字不改样式的话，"队列 1"看起来仍然像实时数据。
+  for (const id of ['tQueue', 'tLevel']) {
+    const el = $(id);
+    if (el) {
+      el.style.opacity = '.45';
+      el.title = 'Gate 不可达，以下是最后一次读到的值';
+    }
+  }
 }
 
 // ============================================================ 队列

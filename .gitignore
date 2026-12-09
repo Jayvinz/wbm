@@ -2,3 +2,9 @@ node_modules/
 dist/
 *.log
 .DS_Store
+
+# 实测产物：每次跑都会生成新目录，不该进仓库。
+# 用前缀而不是逐个列，免得以后新增格子还要回来补。
+.e2e-*/
+.probe-hook.log
+.model-paths.log

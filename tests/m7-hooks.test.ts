@@ -28,7 +28,13 @@ import {
   MAX_IDLE_ROUNDS,
   type HookState,
 } from '../src/hook/budget.ts';
-import { runHook, wantsTakeover, renderStopContext, HOOK_BUDGET_MS } from '../src/hook/main.ts';
+import {
+  runHook,
+  wantsTakeover,
+  renderStopContext,
+  shortSessionTag,
+  HOOK_BUDGET_MS,
+} from '../src/hook/main.ts';
 import { mePath } from '../src/core/paths.ts';
 import { readFile } from 'node:fs/promises';
 
@@ -227,6 +233,26 @@ test('10. 普通对话不触发接管（误判会让会话莫名变成 Manager�
   for (const p of ['帮我改个 bug', '看看这个文件', '', '    ', '跑一下测试']) {
     assert.equal(wantsTakeover(p), false, `不该识别：${JSON.stringify(p)}`);
   }
+});
+
+// ---------------------------------------------------------- 会话显示名
+
+test('10b. 同批启动的宿主会话不能撞名（ULID 前 6 位是时间戳）', () => {
+  // 实测四格会话时踩到：两个 Manager 在 status 里都叫 hook-01a25a，分不清谁是谁。
+  // ULID 前 6 位编码毫秒级时间高位，同一秒起的会话必然相同。
+  const a = '01a25ae1-1ada-7256-92e2-fcc566326413';
+  const b = '01a25add-2ed0-77e9-824e-0369d1385f07';
+  assert.notEqual(shortSessionTag(a), shortSessionTag(b), '同一批次的两个会话必须能区分');
+  assert.equal(shortSessionTag(a), '326413');
+  assert.equal(shortSessionTag(b), '385f07');
+});
+
+test('10c. 人起的短名原样保留，不被切碎', () => {
+  for (const n of ['pane-m', 'mgr', 'abc', 'a-b']) {
+    assert.equal(shortSessionTag(n), n, `不该截断：${n}`);
+  }
+  assert.equal(shortSessionTag(''), 'local', '空值要有兜底');
+  assert.equal(shortSessionTag('   '), 'local', '空白也要有兜底');
 });
 
 // ---------------------------------------------------------------- 注入文本

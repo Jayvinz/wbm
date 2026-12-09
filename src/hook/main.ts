@@ -93,6 +93,30 @@ async function touchGate(home: string): Promise<GateClient | null> {
   return null;
 }
 
+/**
+ * 从宿主 session_id 里取一段能区分会话的短名。
+ *
+ * ## 为什么取**末尾**而不是开头
+ *
+ * 宿主的 session_id 通常是 ULID（`01a25ae1-1ada-7256-...`），
+ * 前 6 位编码的是**毫秒级时间戳的高位** —— 同一秒内启动的多个会话，
+ * 前 6 位完全一样。实测四格会话时就撞上了：两个 Manager 在 `wbm status`
+ * 里都叫 `hook-01a25a`，用户根本分不清哪个是自己那个。
+ *
+ * 尾部才是随机部分。没有 `-` 的 id 也照此处理：取末 6 位，
+ * 短于 6 位就整个用。这只是**显示名**，不影响身份判定（身份靠 sessionId）。
+ */
+export function shortSessionTag(key: string): string {
+  const s = key.trim();
+  if (!s) return 'local';
+  // 只对**像 ULID/UUID 的** id 做截尾：至少含 2 个 `-` 且总长 > 20。
+  // 这样 'pane-m'、'mgr' 这类人起的名字原样保留 —— 它们已经比截断更有辨识度。
+  const looksLikeId = (s.match(/-/g)?.length ?? 0) >= 2 && s.length > 20;
+  if (!looksLikeId) return s;
+  const tail = s.slice(s.lastIndexOf('-') + 1);
+  return tail.length >= 6 ? tail.slice(-6) : tail || s;
+}
+
 /** 读本会话的会话态，没有就自动 join。钩子必须自给自足。 */
 async function ensureSession(client: GateClient, home: string): Promise<Me | null> {
   const file = mePath(home);
@@ -101,7 +125,7 @@ async function ensureSession(client: GateClient, home: string): Promise<Me | nul
 
   const key = process.env.WBM_SESSION ?? 'local';
   const body: Record<string, unknown> = {
-    name: `hook-${key.slice(0, 6)}`,
+    name: `hook-${shortSessionTag(key)}`,
     kind: 'manager',
     pid: process.pid,
     cwd: process.cwd(),
