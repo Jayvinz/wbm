@@ -584,7 +584,40 @@ thinkDeadline = max(thinkDeadline, now + heartbeat.extension)   // extension 默
 总顺延次数 ≤ heartbeat.maxRounds（默认 6）
 ```
 
-**顺延有硬上限**，这是 I3 的要求。`maxRounds × extension = 360s` 是绝对天花板，到顶后无论怎么心跳都兜底，并记 `ask.heartbeat-exhausted` 事件——这是明确的异常信号，说明某个裁决真的失控了，需要人介入，而不是无限续命。
+**顺延有硬上限**，这是 I3 的要求。`maxRounds × extension` 是绝对天花板，到顶后无论怎么心跳都兜底，并记 `ask.heartbeat-exhausted` 事件——这是明确的异常信号，说明某个裁决真的失控了，需要人介入，而不是无限续命。
+
+#### critical 的顺延为什么更保守
+
+`critical` 给 4 × 120s（而非 6 × 60s），是有意的取舍：
+
+**drag 没有收益。** 其他级别的兜底是"猜一个保守值"，质量差所以要尽量拖到有人答；但 `critical` 的兜底是 `halt`——干净停下、明确报告"需你确认"。这个结论本身是安全的，拖久了只是把"安全的暂停"延后。**延迟没有换来更好的决定，只延长了卡住的时间。**
+
+**更长时间会诱导错误行为。** 给足 15 分钟，Agent 更可能强行给出一个它并不确定的结论（"总得有个答案"），而在 critical 场景下，一个错的 `continue` 比 `halt` 危险得多。**时限短在这里是保护，不是缺陷。**
+
+#### critical 的升级出口：`escalate_to_human`
+
+真正复杂的 critical（要不要回滚生产库、要不要跳过灰度）不该由 Agent 靠延长思考解决。所以提供一条显式路径：
+
+```
+wbm escalate <id> --reason <s>
+```
+
+效果：
+
+1. 立即 `resolve(kind='fallback', value='halt', reason='escalated: <s>')`
+2. 记 `ask.escalated` 事件，`wbm status` 与面板高亮
+3. 用**平台原生通知**告知用户（轮次结束时注入 / 面板红条），而不是等 deadline
+4. 后续人工 `reply` 可覆盖（与 halt 同规则）
+
+这样三件事各归其位：
+
+| 情况 | 处理 | 耗时 |
+|------|------|------|
+| 简单 critical | Agent 在 600s 内判完 | 一次思考 |
+| 复杂但 Agent 有把握 | 心跳续命，最多 4×120s | 最长 1080s |
+| **没把握 / 需要人担责** | `escalate` 立即交人工 | 秒级 |
+
+关键是第三条：**Agent 能主动承认"这个我不该独自决定"，而不是硬撑到超时。** 这比单纯缩短时限有效得多——缩短只限制了下限，`escalate` 提供了正确出口。
 
 #### 为什么不靠"Manager 还活着"来推断
 
@@ -614,7 +647,7 @@ thinkDeadline = max(thinkDeadline, now + heartbeat.extension)   // extension 默
 | `info` | 600s | 300s | 6 × 60s | policy 裁决 |
 | `low` | 300s | 240s | 6 × 60s | policy 裁决 |
 | `high` | 180s | **300s** | 6 × 60s | policy（无规则则 fallback 保守值） |
-| `critical` | 300s | **600s** | 4 × 120s | `fallback: halt` |
+| `critical` | 300s | **600s** | 4 × 120s | `fallback: halt`，或 `escalate` 立即交人工 |
 
 **注意 `high` 的两段是反的**：排队上限 180s < 思考预算 300s。这是有意的——宁可让发送方等短一点（没人管就早点兜底），一旦有人接手就给它足够时间把事想清楚。旧设计把两者塞进同一个 180s，等于强迫 Manager 在"刚认领就快超时"的状态下工作。
 
@@ -712,7 +745,7 @@ normal ──► degraded ──► read-only
 `msg.created` `msg.delivered` `msg.acked` `msg.resolved` `msg.expired` `msg.revoked` `msg.invalid-transition`
 
 ### 6.5 裁决
-`ask.pending`（需要人看）`ask.started`（已认领，转 working）`ask.beat`（心跳顺延）`ask.auto`（规则当场裁掉）`ask.answered` `ask.fallback` `ask.halt` `ask.overridden` `ask.heartbeat-exhausted`（顺延到顶，异常信号）
+`ask.pending`（需要人看）`ask.started`（已认领，转 working）`ask.beat`（心跳顺延）`ask.escalated`（主动交人工）`ask.auto`（规则当场裁掉）`ask.answered` `ask.fallback` `ask.halt` `ask.overridden` `ask.heartbeat-exhausted`（顺延到顶，异常信号）
 
 ### 6.6 存储与运维
 `store.compacted` `store.degraded` `store.corrupt-recovered` `doctor.report` `service.installed` `service.removed`
@@ -801,6 +834,8 @@ MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返
   wbm start <id>...                声明「我开始处理了」，pending → working
                                    产生 ask.started，从此走 thinkBudget
   wbm beat <id> [--progress <s>]  心跳，顺延 thinkDeadline（默认 +60s，上限 6 次）
+  wbm escalate <id> --reason <s>   主动交人工：立即 halt + 通知用户（§5.4）
+                                   用于「这个我不该独自决定」的场景
   wbm progress <id> <state>        更新可读进展（不参与计时，只给人看）
 
 消息
@@ -1078,15 +1113,22 @@ wbm/
 42. 心跳中断（`thinkDeadline` 到且无新心跳）→ 兜底，`kind=fallback`
 43. Gate 重启后从 journal 恢复 `working` 状态，按 `startedAt + thinkBudget` 与最后一次心跳取大
 
+**critical 出口专项（§5.4）**
+44. `escalate` 立即产生 `halt` 结论，不占满 600s（耗时 < 1s）
+45. `escalate` 记 `ask.escalated`，`status` 与面板可见
+46. `escalate` 后的结论可被人工 `reply` 覆盖
+47. `critical` 顺延到顶（4 次）后的兜底值与 `halt` 一致，但 `reason` 可区分（`heartbeat-exhausted` vs `escalated`）
+48. 非 Manager（无有效租约）调用 `escalate` 被拒
+
 **CLI 通道专项（§7）**
-44. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
-45. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
-46. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
-47. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
+49. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
+50. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
+51. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
+52. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
 
 **收尾**
-48. shutdown 超过 8s 强制退出
-49. journal fsync 卡住 → 降级但服务继续
+53. shutdown 超过 8s 强制退出
+54. journal fsync 卡住 → 降级但服务继续
 
 ---
 
@@ -1100,10 +1142,10 @@ wbm/
 | **M2** | `gate` 单例 + 固定端口 + endpoint + shutdown | 测试 10-17 全绿（常驻专项） |
 | **M3** | 路由 + 兜底树 + policy | 测试 1-9 全绿（兜底专项） |
 | **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-36 全绿（时限模型专项）；双会话手动走通 |
-| **M4.5** | 状态推进 + 心跳（`start` / `beat` / `progress`） | 测试 37-43 全绿（心跳专项） |
+| **M4.5** | 状态推进 + 心跳 + escalate（`start` / `beat` / `escalate`） | 测试 37-48 全绿（心跳 + critical 出口专项） |
 | **M5** | 扇出裁决 `adjudicate --batch` + `reply --batch` | 测试 24-31 全绿（扇出专项） |
 | **M6** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
-| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 44 全绿 |
+| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 49 全绿 |
 | **M8** | Web 面板 + doctor + gc | 排障一条命令定位 |
 
 四条排序理由，都是踩过的坑：
