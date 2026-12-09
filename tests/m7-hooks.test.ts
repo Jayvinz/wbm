@@ -33,6 +33,7 @@ import {
   wantsTakeover,
   renderStopContext,
   shortSessionTag,
+  cliPrefix,
   HOOK_BUDGET_MS,
 } from '../src/hook/main.ts';
 import { mePath } from '../src/core/paths.ts';
@@ -256,6 +257,38 @@ test('10c. 人起的短名原样保留，不被切碎', () => {
 });
 
 // ---------------------------------------------------------------- 注入文本
+
+test('10d. 注入的命令必须能直接跑（技能目录不在 PATH 上）', () => {
+  // 这条是实打实的坑：钩子原本注入 `wbm inbox`，而 `wbm` 只是 bin/wbm.ts 的
+  // 期望命令名，既没装全局命令、技能目录也不在 PATH 里。模型照抄就 command not found，
+  // 用户看到 AI 报「找不到 wbm」会以为是插件坏了。
+  const cli = cliPrefix('/x/.workbuddy/skills/wbm/bin/wbm-hook.ts');
+  assert.match(cli, /wbm\.ts"?$/, '必须指向真实 CLI 入口');
+  assert.doesNotMatch(cli, /wbm-hook/, '别把钩子入口当 CLI 用');
+  assert.match(cli, /^node /, 'node 一定在 PATH 上，用它当解释器最稳');
+});
+
+test('10e. 反推失败时退回 wbm，不塞一个错的绝对路径', () => {
+  // 入口名不是预期的形态（比如被包了一层 wrapper）时，宁可给个可能不存在的
+  // `wbm`，也不要在提示里写死一条明显错误的路径 —— 后者会让模型困惑更久。
+  assert.equal(cliPrefix(''), 'wbm');
+  assert.equal(cliPrefix('/usr/local/bin/something-else'), 'wbm');
+});
+
+test('10f. 注入文案里不能出现裸的 `wbm ` 命令', () => {
+  // 守门断言：将来有人改文案时又写成 `wbm inbox`，这里会红。
+  const text = renderStopContext(
+    {
+      items: [{ id: 'm_1', level: 'high', subject: 'x', remainingMs: null, correlId: null, advice: null }],
+      escalated: [],
+      suggestedConcurrency: 1,
+      earliestRemainingMs: null,
+    },
+    { rounds: 1, remainingRounds: 11, cli: 'node "/p/wbm.ts"' },
+  );
+  assert.match(text, /node "\/p\/wbm\.ts" adjudicate/);
+  assert.doesNotMatch(text, /建议执行：wbm /, '不能注入裸命令名');
+});
 
 test('11. 注入文本含 id / 轮次 / 建议命令，Manager 不用自己算', () => {
   const text = renderStopContext(

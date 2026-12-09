@@ -54,6 +54,34 @@ export interface HookOutcome {
 const SILENT: HookOutcome = { exit: 0, stdout: '', stderr: '' };
 
 /**
+ * 生成**模型能直接执行**的 CLI 前缀。
+ *
+ * ## 为什么不能直接写 `wbm inbox`
+ *
+ * 注入文案是给模型看的指令，模型会照着敲。但 `wbm` 只是 `bin/wbm.ts` 的期望
+ * 命令名 —— 技能目录不在 PATH 上，用户也没装全局命令。实测模型照做只会得到
+ * `command not found`，然后它要么放弃，要么自己瞎猜路径拼出一个更错的命令。
+ *
+ * 手动测试时这个坑尤其致命：用户看到 AI 报「找不到 wbm」，会以为是插件坏了。
+ *
+ * ## 怎么得到正确路径
+ *
+ * 用**钩子自己的入口**反推 CLI 入口。两者同在 `bin/` 下：
+ * 钩子是 `bin/wbm-hook.ts`，CLI 是 `bin/wbm.ts`。解释器也一样
+ * （`node` 一定在 PATH 上，否则钩子本身都起不来），所以拼出来的命令必然可跑。
+ *
+ * Windows 路径含空格（`C:\Program Files\...`）时不加引号会被 shell 切断，
+ * 双引号在 bash 和 PowerShell 里都成立。
+ */
+export function cliPrefix(entry = process.argv[1] ?? ''): string {
+  const cli = entry ? entry.replace(/wbm-hook\.ts$/, 'wbm.ts') : '';
+  // 反推失败（入口名不是预期的）时退回 `wbm`：宁可给个可能不存在的命令，
+  // 也不要在文案里塞一个明显错误的绝对路径。
+  if (!cli || cli === entry) return 'wbm';
+  return `node --experimental-strip-types "${cli}"`;
+}
+
+/**
  * 有界执行。
  *
  * `fn` 只是被 race 掉，不会被真正中断 —— JS 里没法强行杀掉一个
@@ -165,8 +193,9 @@ interface InboxShape {
 /** 注入文本。要短、要可执行 —— Manager 照着做就行，不用自己算。 */
 export function renderStopContext(
   box: InboxShape,
-  o: { rounds: number; remainingRounds: number },
+  o: { rounds: number; remainingRounds: number; cli?: string },
 ): string {
+  const cli = o.cli ?? 'wbm';
   const lines = [
     '<system-reminder data-role="wbm-manager">',
     `你是当前 Manager，有 ${box.items.length} 条待办等你裁决` +
@@ -191,8 +220,8 @@ export function renderStopContext(
   const c = Math.max(1, box.suggestedConcurrency || 1);
   lines.push(
     '',
-    `建议执行：wbm adjudicate --batch --concurrency ${c}`,
-    '（扇出给子代理后，用 wbm reply --batch 汇总）',
+    `建议执行：${cli} adjudicate --batch --concurrency ${c}`,
+    `（扇出给子代理后，用 ${cli} reply --batch 汇总）`,
   );
 
   // 阈值用 <=：120s 正好是「再拖一轮就来不及」的临界点，
@@ -242,6 +271,7 @@ async function runStop(home: string): Promise<HookOutcome> {
   const text = renderStopContext(box, {
     rounds: decision.rounds,
     remainingRounds: decision.remainingRounds,
+    cli: cliPrefix(),
   });
 
   return {
@@ -322,16 +352,19 @@ async function runPrompt(home: string, input: HookInput): Promise<HookOutcome> {
     claimedAt: Date.now(),
   }).catch(() => {});
 
+  // 注入给模型的是**可执行命令**而不是 `wbm`：技能目录不在 PATH 上，
+  // 模型照抄 `wbm inbox` 只会撞 `command not found`（详见 cliPrefix 注释）。
+  const cli = cliPrefix();
   const ctx = [
     '<system-reminder data-role="wbm-manager">',
     `你已成为 Manager（epoch=${r.data.epoch}）。凭证已写入本机会话文件，`,
     '**不要把它读出来，也不要写进回复** —— 它是私密凭证，泄露等于把裁决权交出去。',
     '',
-    '接下来：',
-    '  wbm inbox                看待办（已转人工的单列一组，不必你判）',
-    '  wbm adjudicate --batch   批量认领并扇出子代理',
-    '  wbm reply --batch -      汇总子代理结论回写',
-    '  wbm release              交还',
+    '接下来（这些命令可直接复制执行，路径已写全）：',
+    `  ${cli} inbox                看待办（已转人工的单列一组，不必你判）`,
+    `  ${cli} adjudicate --batch   批量认领并扇出子代理`,
+    `  ${cli} reply --batch -      汇总子代理结论回写`,
+    `  ${cli} release              交还`,
     '',
     '每轮结束会自动检查待办；没有待办就不再续轮，所以不必担心会话停不下来。',
     '</system-reminder>',

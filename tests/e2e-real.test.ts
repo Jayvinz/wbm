@@ -547,9 +547,12 @@ test('91. 有待办时 Stop 钩子 exit 2 并注入 stopReason（宿主契约）
   assert.equal(parsed.continue, false, 'continue 必须是 false（续轮靠退出码，不靠这个字段）');
   assert.equal(typeof parsed.stopReason, 'string');
 
-  // 注入内容要能直接照着做：id、轮次、下一步命令都得在
+  // 注入内容要能直接照着做：id、轮次、下一步命令都得在。
+  // 注意这里**不能**只断言裸的 `wbm adjudicate` —— 技能目录不在 PATH 上，
+  // 模型照抄会 command not found。真正要守的是「命令带全了可执行路径」。
   assert.ok(parsed.stopReason.includes(box.items[0]!.id), '注入文本必须含待办 id，否则 Manager 无从下手');
-  assert.match(parsed.stopReason, /wbm adjudicate/);
+  assert.match(parsed.stopReason, /adjudicate --batch/, '要给出下一步命令');
+  assert.match(parsed.stopReason, /wbm\.ts"?\s+adjudicate/, '命令必须指到真实 CLI 文件，不能是裸的 wbm');
   assert.match(parsed.stopReason, /<system-reminder/);
 
   await reap(h);
