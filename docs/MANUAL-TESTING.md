@@ -26,7 +26,12 @@ wbm doctor
 cd ~/.workbuddy/skills/wbm && node scripts/install-cli.mjs
 ```
 
-装完**新开一个终端**再试。
+Windows 上它装到 `%APPDATA%\npm`（npm 全局 bin，一般已在 PATH）。
+装完**新开一个终端**再试 —— 已开的窗口不会重新读 PATH。
+
+> 如果装到 `~/bin`：那是 Git Bash 专用的 PATH 位置，PowerShell 里认不到。
+> 用上面的默认位置，或者 `--dir` 指定一个你 PATH 里已有的目录。
+> `node scripts/install-cli.mjs --print` 可以先看会生成什么，`--remove` 卸载。
 
 ---
 
@@ -216,7 +221,9 @@ wbm logs --tail 50      # Gate 日志
 
 | 现象 | 原因 | 怎么办 |
 |---|---|---|
-| `wbm: command not found` | 没装启动器 | `node scripts/install-cli.mjs`，然后新开终端 |
+| `wbm: command not found` | 没装启动器，或当前终端没重新读 PATH | `node scripts/install-cli.mjs`，然后**新开**终端 |
+| `wbm doctor` 全绿但端到端不通 | Gate 在，但没人在管 | `wbm claim` 或窗口里说「你来管着」 |
+| 敲 `wbm` 吐一行乱码再执行 | 旧版 `.cmd` 用了中文（已修） | 重装启动器 |
 | `whoami` 说没接入 | 终端里没设 `WBM_SESSION` | 见 §4 的关键提醒 |
 | `ask` 立刻 `manager-offline` | 没人 claim | 窗口 A 说「你来管着」 |
 | 说了「你来管着」没反应 | 没命中触发词 | 用 §2.2 列的那几个说法之一 |
