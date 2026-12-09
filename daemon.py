@@ -113,6 +113,9 @@ class Store:
         self.sessions: dict[str, dict] = {}
         self.asks: dict[str, dict] = {}
         self.calls: dict[str, dict] = {}
+        # 当前 Manager（单一持有）。会话按轮存在，重启后 Manager 大概率已经
+        # 不是同一个进程了，所以 load() 里会清空，由新会话重新接管。
+        self.manager: dict = {}
         self.load()
 
     def cond(self, sid: str) -> threading.Condition:
@@ -132,6 +135,12 @@ class Store:
         self.sessions = data.get("sessions", {}) or {}
         self.asks = data.get("asks", {}) or {}
         self.calls = data.get("calls", {}) or {}
+        # Manager 持有权刻意不跨重启继承：daemon 重启后那个会话的进程
+        # 很可能已经不在了，继续认为它是 Manager 只会让队列无人处理。
+        # epoch 保留下来，用于让旧会话的迟到操作能被识别为过期。
+        prev_mgr = data.get("manager") or {}
+        self.manager = {"epoch": prev_mgr.get("epoch") or 0, "session": None,
+                        "name": None, "since": None, "seen_at": None}
         for s in self.sessions.values():
             # 重启后一律视为离线，避免幽灵活跃
             if s.get("state") not in ("left", "exited"):
@@ -146,7 +155,7 @@ class Store:
         HOME.mkdir(parents=True, exist_ok=True)
         tmp = STATE_FILE.with_suffix(".tmp")
         payload = {"sessions": self.sessions, "asks": self.asks,
-                   "calls": self.calls, "saved_at": now()}
+                   "calls": self.calls, "manager": self.manager, "saved_at": now()}
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, STATE_FILE)
 
@@ -162,10 +171,14 @@ def new_id(prefix: str) -> str:
 
 def op_join(body: dict) -> dict:
     name = (body.get("name") or "").strip()
-    kind = body.get("kind") or "worker"
     sid = (body.get("session") or "").strip() or new_id("s")
     with STORE.lock:
         old = STORE.sessions.get(sid)
+        # kind 不进 body 时沿用旧值。这点很关键：Manager 每轮都可能重新 join
+        # 一次（比如会话重启后），如果无条件回落成 worker，它会把自己降级，
+        # 而 state 里 manager 的持有权还在它身上 —— 变成"名义上是管理者、
+        # kind 却是下属"的分裂状态，注入钩子也会跟着判断错。
+        kind = body.get("kind") or (old or {}).get("kind") or "worker"
         s = {
             "id": sid,
             "name": name or (old or {}).get("name") or sid,
@@ -200,6 +213,96 @@ def op_leave(body: dict) -> dict:
         STORE.cond(sid).notify_all()
     log_event("leave", {"session": sid})
     return {"ok": True}
+
+
+def op_manager(body: dict) -> dict:
+    """把一个已 join 的会话升级为 Manager。
+
+    设计动机：用户希望"在会话里说一句话就接管"，而不是去终端敲命令。
+    升级本身只是把会话标成 kind=manager 并记进 state，真正的接管动作
+    由会话自己通过 /pending + /answer 完成。
+
+    epoch 的用途：会话是按轮存在的，用户很可能关掉旧的 Manager 重新开一个。
+    旧会话如果还能发 /answer，就会和新 Manager 打架。所以每次升级 epoch+1，
+    旧 Manager 带着过期的 epoch 来操作时会拿到 replaced 标志，自己闭嘴。
+    """
+    sid = (body.get("session") or "").strip()
+    if not sid:
+        return {"ok": False, "error": "session required"}
+    with STORE.lock:
+        s = STORE.sessions.get(sid)
+        if not s:
+            return {"ok": False, "error": "unknown session, join first"}
+        if s.get("state") == "left":
+            return {"ok": False, "error": "session has left; rejoin first"}
+
+        prev = STORE.manager or {}
+        # 已经是 Manager 就只续期，不涨 epoch——否则它自己每轮刷新都会把自己作废
+        if prev.get("session") == sid:
+            epoch = prev.get("epoch") or 1
+        else:
+            epoch = (prev.get("epoch") or 0) + 1
+
+        s["kind"] = "manager"
+        s["name"] = (body.get("name") or s.get("name") or sid).strip()
+        s["state"] = "working"
+        s["last_seen"] = now()
+        s["last_action"] = "接管为 Manager"
+        STORE.manager = {
+            "session": sid, "name": s["name"], "epoch": epoch,
+            "since": prev.get("since") if prev.get("session") == sid else now(),
+            "seen_at": now(),
+        }
+        STORE.persist()
+        pending = [a for a in STORE.asks.values() if a["status"] == "pending"]
+        sessions = [x for x in STORE.sessions.values()
+                    if x.get("state") not in ("left", "exited")]
+        replaced = prev.get("session") if prev.get("session") and prev["session"] != sid else None
+        payload = _manager_view(pending, sessions, epoch, sid)
+    log_event("manager.takeover", {"session": sid, "epoch": epoch,
+                                   "replaced": replaced, "pending": len(pending)})
+    return {"ok": True, "epoch": epoch, "replaced": replaced, **payload}
+
+
+def _manager_view(pending: list, sessions: list, epoch: int, sid: str) -> dict:
+    """Manager 需要的全景：待裁决（带建议）、下属状态、通话。"""
+    items = []
+    for a in sorted(pending, key=lambda x: x.get("created_at") or 0):
+        owner = STORE.sessions.get(a.get("session")) or {}
+        items.append(policy_mod.summary_for_manager(owner, a))
+    return {
+        "pending": items,
+        "pending_count": len(items),
+        "sessions": [
+            {"id": x["id"], "name": x.get("name"), "kind": x.get("kind"),
+             "state": x.get("state"), "policy": x.get("policy"),
+             "last_action": (x.get("last_action") or "")[:100],
+             "asks_total": x.get("asks_total", 0)}
+            for x in sorted(sessions, key=lambda y: y.get("last_seen", 0), reverse=True)
+        ],
+        "calls": [calls_mod.public(c) for c in STORE.calls.values()
+                  if c["status"] not in calls_mod.TERMINAL],
+        "epoch": epoch,
+    }
+
+
+def op_pending(body: dict) -> dict:
+    """待裁决队列 + 建议。Manager 每轮取一次，替代人工 inbox。"""
+    sid = (body.get("session") or "").strip()
+    with STORE.lock:
+        cur = STORE.manager or {}
+        if cur.get("session") == sid:
+            STORE.manager["seen_at"] = now()
+            STORE.persist()
+        stale = bool(sid and cur.get("session") and cur["session"] != sid
+                     and cur.get("epoch"))
+        epoch = cur.get("epoch") or 0
+        pending = [a for a in STORE.asks.values() if a["status"] == "pending"]
+        sessions = [x for x in STORE.sessions.values()
+                    if x.get("state") not in ("left", "exited")]
+        view = _manager_view(pending, sessions, epoch, sid)
+    return {"ok": True, "is_manager": cur.get("session") == sid,
+            "stale": stale, **view}
 
 
 def op_heartbeat(body: dict) -> dict:
@@ -375,6 +478,24 @@ def op_answer(body: dict) -> dict:
     if not ask_id or not decision:
         return {"ok": False, "error": "ask_id and decision required"}
     with STORE.lock:
+        # 代际校验：带 epoch 的调用方必须与当前 Manager 同代。
+        # 用户关掉旧 Manager 重开一个之后，旧会话手里的 epoch 就过期了；
+        # 不拦的话两边会对着同一条待裁决互相覆盖，下属看到的结果随机。
+        # 不带 epoch 的调用（人工 wbm answer）不校验，人永远有权覆盖。
+        req_epoch = body.get("epoch")
+        cur = STORE.manager or {}
+        if req_epoch is not None and cur.get("epoch") and int(req_epoch) != int(cur["epoch"]):
+            return {"ok": False, "error": "stale manager epoch",
+                    "current_epoch": cur.get("epoch"),
+                    "current_manager": cur.get("session")}
+        # 光比 epoch 还不够：任意会话只要抄走当前 epoch 的数字就能裁决。
+        # 调用方自报的 session 必须就是当前 Manager 本人。
+        caller = (body.get("session") or "").strip()
+        if req_epoch is not None and caller and cur.get("session") \
+                and caller != cur["session"]:
+            return {"ok": False, "error": "not the current manager",
+                    "current_epoch": cur.get("epoch"),
+                    "current_manager": cur.get("session")}
         ask = STORE.asks.get(ask_id)
         if not ask:
             return {"ok": False, "error": "unknown ask"}
@@ -608,6 +729,8 @@ ROUTES = {
     "/asks": op_asks,
     "/status": op_status,
     "/spawn": op_spawn,
+    "/manager": op_manager,
+    "/pending": op_pending,
 }
 
 

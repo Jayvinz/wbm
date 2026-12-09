@@ -188,7 +188,7 @@ shell 启动，那个 shell 被宿主注入了上百个变量，其中至少两�
 
 ## 测试
 
-68 个自动化用例，全部断言可观察行为，不 mock：
+79 个自动化用例，全部断言可观察行为，不 mock：
 
 ```bash
 python tests/test_all.py            # 全跑（约 4-6 分钟）
@@ -216,6 +216,9 @@ python tests/test_all.py -v         # 失败时打完整栈
 | spawn 失败无痕迹 | 进程秒退，会话永远停在 `spawned` | 加早退探测，失败即报错并记 `exit_reason` |
 | 裁决后查不到请示 | `/asks` 只返回 pending，无法对账 | 支持 `status=pending/answered/all` 与 `ask_id` 过滤；新增 `wbm asks` |
 | 裁决会“复活”已离开的会话 | leave 后补裁决，状态变回 `working`，在视图里显示"在干活" | `op_answer` 与 `op_ask` 唤醒路径都校验 `left/exited`，`leave` 不可逆 |
+| 失权 Manager 收不到提醒 | 钩子先判 `is_manager` 就返回了，而失权者恰好 `is_manager=False` | 把 `stale` 判断提到 `is_manager` 之前 |
+| `join` 会把 Manager 降级 | 重连时不带 `kind`，无条件回落成 `worker`，与仍持有 Manager 权形成分裂状态 | `kind` 缺省时沿用旧值 |
+| Manager 裁决被记成人工 | `--by` 的 argparse 默认值是 `"human"`，永远优先于推导 | 默认改 `None`，按有无 `--epoch` 推断 |
 
 也有几处是**测试自己写错了**（参数名记错、断言口径过窄），一并修正——
 这类也要记，否则下次还会踩：
@@ -226,6 +229,9 @@ python tests/test_all.py -v         # 失败时打完整栈
 - 通话审批参数是 `manage`（对应 CLI 的 `--via-manager`），响铃超时是 `ttl`
 - Windows 上 `Path("/tmp/x")` 会解析成 `\tmp\x`，与 git-bash 的 `/tmp` 不是同一目录
 - `-p` 模式的 prompt 含换行时，正文会被吃掉——多行任务描述写不得
+- `wbm ask` 的问题是**位置参数**，没有 `--question`
+- `/manager` 不会自动 join（CLI 的 `upgrade` 会）。写用例时得先 `join`——
+  这个差异本身是对的：HTTP 层不该偷偷造会话，CLI 层才做用户心智上的便利
 
 ## 已验证
 
@@ -330,6 +336,42 @@ curl -s -X POST http://127.0.0.1:PORT/a2a \
 A2A Task **不另建状态机**，而是对内部 `asks` 的投影。原因是双份真相必然不一致。
 代价是 A2A 的 `submitted` 态在这里没有实际停留时间（新请示直接进裁决或
 `INPUT_REQUIRED`），属于有意简化，不是遗漏。
+
+## 为什么 Manager 要靠"注入"而不是"轮询"（关键设计）
+
+会话是**按轮存在**的：用户说一句话，模型跑几轮，然后停下等下一句。它没有
+"空闲时执行代码"的概念。这意味着任何"Manager 后台轮询队列"的方案都走不通——
+没有后台，只有轮。
+
+三条路及其问题：
+
+| 做法 | 问题 |
+|---|---|
+| 要求用户每轮先敲 `wbm pending` | 把 CLI 负担转嫁给用户，和"说一句话就接管"的初衷相悖 |
+| `Stop` 钩子把人重新叫醒 | 会形成自我驱动的循环，容易失控烧 token |
+| `UserPromptSubmit` 注入 | 不占轮、不阻塞、不产生意外轮次——**选它** |
+
+具体做法：用户每次发消息时，钩子把队列摘要塞进 `hookSpecificOutput.additionalContext`。
+模型这一轮**开局就看见**"有 3 条在等我"，不需要任何人提醒，也永远不会因为忘了轮询而漏。
+队列为空时不注入（省 token），失权时注入一句"你已被接管，停手"。
+
+代价是**只能被动等用户开口**：如果下属急等裁决而用户一直不说话，Manager 不会主动醒来。
+这是刻意的——宁可慢，也不让模型自己给自己排轮次。
+
+## epoch：换人之后旧 Manager 必须失权
+
+用户很可能关掉旧 Manager 重开一个。旧会话如果还能裁决，两边会对着同一条请示
+互相覆盖，下属看到的结果取决于谁的请求后到。所以每次升级 `epoch + 1`：
+
+- 同一会话重复 `upgrade` **不**涨 epoch（否则它自己每轮刷新就把自己作废了）
+- 带过期 epoch 的裁决被拒（`stale manager epoch`，退出码 4）
+- **但只比 epoch 数字不够**：epoch 是公开的（注入内容里就写着），任何会话抄过去
+  就能裁决。所以 CLI 同时自报 session，daemon 核对"你是不是当前 Manager 本人"，
+  不是就报 `not the current manager`
+- **不带 epoch 的裁决完全跳过校验**——人是最后兜底，人被系统卡住就没意义了
+
+归属也记清：Manager 带 `--epoch` 裁的记 `manager`，不带记 `human`。
+审计时"谁拍板的"比"拍板成什么"更值钱，全记 `human` 就追不回去了。
 
 ## spawn 的一条环境限制（实测）
 

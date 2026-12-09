@@ -116,6 +116,16 @@ class Ctx:
                               cwd=str(ROOT), env=e, input=json.dumps(payload),
                               capture_output=True, text=True, timeout=timeout)
 
+    def manager_hook(self, payload: dict, timeout: float = 60,
+                     env: dict | None = None) -> subprocess.CompletedProcess:
+        """Manager 注入钩子是独立的脚本，别和 PreToolUse 那个混用。"""
+        e = dict(self.env)
+        if env:
+            e.update(env)
+        return subprocess.run([PY, str(ROOT / "hooks" / "wbm_manager_hook.py")],
+                              cwd=str(ROOT), env=e, input=json.dumps(payload),
+                              capture_output=True, text=True, timeout=timeout)
+
     # ---------------- 便捷 ----------------
     def join(self, sid: str, name: str, policy: str = "auto", kind: str = "worker"):
         r = self.post("/join", {"session": sid, "name": name,
@@ -1833,6 +1843,324 @@ def test_spawn_requires_task(c: Ctx):
     r = c.post("/spawn", {})
     ok(not r.get("ok"), "空 task 应被拒")
     ok("task" in (r.get("error") or ""), f"错误信息不对: {r.get('error')}")
+
+
+# =====================================================================
+# Manager 升级（提示词即接管）
+# =====================================================================
+
+@case
+def test_upgrade_makes_session_manager(c: Ctx):
+    """upgrade 把普通会话升成 Manager，并给出可执行摘要。"""
+    p = c.cli("upgrade", "--session", "sM", "--name", "总管", expect=0)
+    ok("已接管" in p.stdout, f"输出里没有接管确认: {p.stdout[:300]}")
+    ok("epoch=" in p.stdout, f"未告知 epoch: {p.stdout[:300]}")
+
+    r = c.post("/pending", {"session": "sM"})
+    ok(r.get("ok"), f"pending 失败: {r}")
+    ok(r.get("is_manager"), "upgrade 后应被识别为 Manager")
+    ok(r.get("epoch") == 1, f"首次接管 epoch 应为 1，实际 {r.get('epoch')}")
+
+
+@case
+def test_upgrade_auto_joins_unjoined_session(c: Ctx):
+    """
+    没 join 过的会话直接 upgrade 也应当成功。
+
+    用户的心智是"说一句话就接管"，不该因为漏了 join 这一步被拒——
+    那是把 CLI 的仪式感强加给用户。
+    """
+    r = c.post("/manager", {"session": "sNew", "name": "没登记过"})
+    # 直接调 /manager 要求先 join（这是内部契约）
+    ok(not r.get("ok"), "未 join 的会话直接 /manager 应被拒")
+    ok("join" in (r.get("error") or "").lower(), f"错误应提示先 join: {r.get('error')}")
+
+    # 但走 CLI 时应当自动补上 join
+    p = c.cli("upgrade", "--session", "sNew2", "--name", "自动登记", expect=0)
+    ok("已接管" in p.stdout, f"CLI 应自动 join 并接管: {p.stdout[:300]}")
+    ids = {s["id"] for s in c.status()["sessions"]}
+    ok("sNew2" in ids, "自动 join 后会话应出现在状态里")
+
+
+@case
+def test_pending_includes_advice(c: Ctx):
+    """待裁决摘要要带建议，且 critical 不给建议。"""
+    import threading
+    c.join("sW", "干活", policy="agent")
+    c.post("/manager", {"session": "sMA", "name": "管事"})
+
+    def ask(q, lv):
+        c.post("/ask", {"session": "sW", "question": q, "level": lv, "timeout": 15})
+
+    ts = [threading.Thread(target=ask, args=("报错了能重试吗", "info")),
+          threading.Thread(target=ask, args=("要不要清空数据库", "critical"))]
+    for t in ts:
+        t.start()
+
+    items = []
+    for _ in range(80):
+        items = c.post("/pending", {"session": "sMA"}).get("pending") or []
+        if len(items) >= 2:
+            break
+        time.sleep(0.2)
+    ok(len(items) >= 2, f"应有 2 条待裁决，实际 {len(items)}")
+
+    by_level = {}
+    for it in items:
+        by_level[it["level"]] = it
+
+    info = by_level.get("info") or {}
+    ok((info.get("advice") or {}).get("suggested") == "continue",
+       f"info 级应给 continue 建议: {info.get('advice')}")
+    ok((info.get("advice") or {}).get("confidence") == "rule",
+       f"应标明建议来自规则: {info.get('advice')}")
+
+    crit = by_level.get("critical") or {}
+    ok((crit.get("advice") or {}).get("suggested") is None,
+       f"critical 不应给自动建议（避免诱导照抄）: {crit.get('advice')}")
+
+    for t in ts:
+        t.join(timeout=20)
+
+
+@case
+def test_manager_takeover_invalidates_old_manager(c: Ctx):
+    """
+    换人接管后，旧 Manager 必须失权。
+
+    会话按轮存在，用户很可能关掉旧 Manager 重开一个。如果旧会话还能裁决，
+    两边会对同一条请示互相覆盖，下属看到的结果取决于谁的请求后到。
+    """
+    c.join("sW", "干活", policy="agent")
+    c.join("sOld", "旧管理者", policy="agent")
+    r1 = c.post("/manager", {"session": "sOld", "name": "旧管理者"})
+    ok(r1.get("ok"), f"首次接管失败: {r1}")
+    epoch1 = r1["epoch"]
+
+    c.join("sNew", "新管理者", policy="agent")
+    r2 = c.post("/manager", {"session": "sNew", "name": "新管理者"})
+    ok(r2.get("ok"), f"再次接管失败: {r2}")
+    ok(r2["epoch"] == epoch1 + 1, f"epoch 应递增: {epoch1} → {r2['epoch']}")
+    ok(r2.get("replaced") == "sOld", f"应说明接管了谁: {r2.get('replaced')}")
+
+    # 旧 Manager 查队列：stale
+    p = c.post("/pending", {"session": "sOld"})
+    ok(p.get("stale"), f"旧 Manager 应被标记 stale: {p.get('stale')}")
+    ok(not p.get("is_manager"), "旧 Manager 不应再是 is_manager")
+
+    # 旧 Manager 用过期 epoch 裁决：被拒
+    import threading
+    def worker():
+        c.post("/ask", {"session": "sW", "question": "继续吗", "timeout": 15})
+    t = threading.Thread(target=worker)
+    t.start()
+    aid = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            aid = items[0]["id"]
+            break
+        time.sleep(0.2)
+    ok(aid, "未产生待裁决")
+
+    bad = c.post("/answer", {"ask_id": aid, "decision": "stop", "epoch": epoch1})
+    ok(not bad.get("ok"), f"过期 epoch 的裁决应被拒: {bad}")
+    ok("stale" in (bad.get("error") or ""), f"错误应说明理由: {bad.get('error')}")
+
+    # 新 Manager 用正确 epoch：通过
+    good = c.post("/answer", {"ask_id": aid, "decision": "continue", "epoch": r2["epoch"]})
+    ok(good.get("ok"), f"当前 Manager 的裁决应通过: {good}")
+    t.join(timeout=20)
+
+
+@case
+def test_human_answer_without_epoch_always_works(c: Ctx):
+    """人工裁决不带 epoch 时永远有权覆盖——人是最后兜底。"""
+    import threading
+    c.join("sW", "干活", policy="agent")
+    c.post("/manager", {"session": "sM", "name": "管理者"})
+
+    def worker():
+        c.post("/ask", {"session": "sW", "question": "能删吗", "timeout": 15})
+    t = threading.Thread(target=worker)
+    t.start()
+    aid = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            aid = items[0]["id"]
+            break
+        time.sleep(0.2)
+    ok(aid, "未产生待裁决")
+
+    p = c.cli("answer", aid, "stop", "--reason", "人工叫停", expect=0)
+    ok("已裁决" in p.stdout, f"人工裁决失败: {p.stdout}")
+    t.join(timeout=20)
+
+
+@case
+def test_manager_answer_attributed_to_manager(c: Ctx):
+    """
+    Manager 带 --epoch 裁决时，归属应记成 manager 而不是 human。
+
+    审计里"谁拍板的"比"拍板成什么"更值钱。全记 human 就分不出是模型
+    自作主张还是人下的令，出了问题追不回去。
+    """
+    import threading
+    c.join("sW", "干活", policy="agent")
+    c.join("sMgr", "管事", policy="agent")
+    up = c.post("/manager", {"session": "sMgr", "name": "管事"})
+    epoch = up["epoch"]
+
+    def worker():
+        c.post("/ask", {"session": "sW", "question": "能继续吗", "timeout": 15})
+    t = threading.Thread(target=worker)
+    t.start()
+    aid = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            aid = items[0]["id"]
+            break
+        time.sleep(0.2)
+    ok(aid, "未产生待裁决")
+
+    p = c.cli("answer", aid, "continue", "--reason", "按建议放行",
+              "--epoch", str(epoch), "--session", "sMgr", expect=0)
+    ok("已裁决" in p.stdout, f"Manager 裁决失败: {p.stdout}")
+
+    hist = c.post("/asks", {"status": "all"}).get("asks") or []
+    rec = [a for a in hist if a.get("id") == aid]
+    ok(rec, f"应有该请示记录: {hist}")
+    ok(rec[0].get("answered_by") == "manager",
+       f"应记为 manager 而非 human: {rec[0].get('answered_by')}")
+    t.join(timeout=20)
+
+
+@case
+def test_borrowed_epoch_rejected(c: Ctx):
+    """
+    非 Manager 会话拿着正确的 epoch 数字也不能裁决。
+
+    只比 epoch 数字有漏洞：epoch 是公开的（注入内容里就写着），
+    任何会话抄过去就能裁。必须校验调用方 session 就是当前 Manager。
+    """
+    import threading
+    c.join("sW", "干活", policy="agent")
+    c.join("sMgr", "管事", policy="agent")
+    c.join("sBad", "冒充者", policy="agent")
+    up = c.post("/manager", {"session": "sMgr", "name": "管事"})
+    epoch = up["epoch"]
+
+    def worker():
+        c.post("/ask", {"session": "sW", "question": "能删吗", "level": "critical",
+                        "timeout": 12})
+    t = threading.Thread(target=worker)
+    t.start()
+    aid = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            aid = items[0]["id"]
+            break
+        time.sleep(0.2)
+    ok(aid, "未产生待裁决")
+
+    # 冒充者：epoch 数字对，但 session 不是当前 Manager
+    p = c.cli("answer", aid, "continue", "--epoch", str(epoch),
+              "--session", "sBad", expect=1)
+    ok("manager" in (p.stderr or "").lower() or "不是当前" in (p.stderr or ""),
+       f"应拒绝非 Manager 的裁决: {p.stderr}")
+
+    # 队列里那条应仍是 pending
+    pend = c.post("/asks", {"status": "pending"}).get("asks") or []
+    ok(any(a.get("id") == aid for a in pend), "冒充的裁决不应生效")
+
+    # 真人兜底：不带 epoch 永远有权
+    c.cli("answer", aid, "stop", "--reason", "人工叫停", expect=0)
+    t.join(timeout=20)
+
+
+@case
+def test_manager_hook_injects_pending(c: Ctx):
+    """
+    UserPromptSubmit 钩子把待裁决注入 Manager 上下文。
+
+    这是"不用记着轮询"的关键：会话按轮存在，没有后台轮询的余地。
+    只在用户开口时把现状附上，既解决了遗漏，又不产生意外轮次。
+    """
+    import threading
+    c.join("sW", "干活", policy="agent")
+    c.join("sMgr", "管事", policy="agent")
+    c.post("/manager", {"session": "sMgr", "name": "管事"})
+
+    # 队列空时不该注入任何东西
+    p = c.manager_hook({"hook_event_name": "UserPromptSubmit", "session_id": "sMgr"},
+                       env={"WBM_HOME": str(c.home)})
+    ok(p.returncode == 0, f"钩子退出码应为 0: {p.returncode}")
+    ok(not p.stdout.strip(), f"队列空时不应注入: {p.stdout[:200]}")
+
+    # 造一条待裁决
+    def worker():
+        c.post("/ask", {"session": "sW", "question": "报错了能重试吗",
+                        "level": "info", "timeout": 15})
+    t = threading.Thread(target=worker)
+    t.start()
+    for _ in range(60):
+        if c.post("/asks", {"status": "pending"}).get("asks"):
+            break
+        time.sleep(0.2)
+
+    p = c.manager_hook({"hook_event_name": "UserPromptSubmit", "session_id": "sMgr"},
+                       env={"WBM_HOME": str(c.home)})
+    ok(p.returncode == 0, f"钩子退出码应为 0: {p.returncode}")
+    out = json.loads(p.stdout) if p.stdout.strip() else {}
+    ctx = ((out.get("hookSpecificOutput") or {}).get("additionalContext") or "")
+    ok(ctx, f"有以待裁决时未注入上下文: {p.stdout[:300]}")
+    ok("待裁决" in ctx, f"注入内容应提到待裁决: {ctx[:300]}")
+    ok("epoch" in ctx.lower(), f"注入内容应带 epoch（裁决需要）: {ctx[:300]}")
+    ok("wbm answer" in ctx, f"注入内容应给出裁决命令: {ctx[:300]}")
+    ok("报错了能重试吗" in ctx, f"注入内容应含具体问题: {ctx[:300]}")
+
+    t.join(timeout=20)
+
+
+@case
+def test_manager_hook_ignores_workers(c: Ctx):
+    """非 Manager 会话：钩子完全不干预。"""
+    c.join("sW", "干活", policy="agent")
+    p = c.manager_hook({"hook_event_name": "UserPromptSubmit", "session_id": "sW"},
+                       env={"WBM_HOME": str(c.home)})
+    ok(p.returncode == 0, f"退出码应为 0: {p.returncode}")
+    ok(not p.stdout.strip(), f"普通会话不该被注入任何东西: {p.stdout[:200]}")
+
+
+@case
+def test_manager_hook_silent_when_daemon_down(c: Ctx):
+    """daemon 没跑时钩子静默退出，绝不阻塞用户发消息。"""
+    c.down()
+    p = c.manager_hook({"hook_event_name": "UserPromptSubmit", "session_id": "sAny"},
+                       env={"WBM_HOME": str(c.home)})
+    ok(p.returncode == 0, f"daemon 不可达时应静默放行: {p.returncode}")
+    ok(not p.stdout.strip(), f"不该有输出: {p.stdout[:200]}")
+    c.up()   # 恢复上下文，避免后续清理报错
+
+
+@case
+def test_manager_hook_warns_stale(c: Ctx):
+    """被接管后，旧 Manager 发消息时应收到"你已失权"的提醒。"""
+    c.join("sOld", "旧", policy="agent")
+    c.join("sNew", "新", policy="agent")
+    c.post("/manager", {"session": "sOld", "name": "旧"})
+    c.post("/manager", {"session": "sNew", "name": "新"})
+
+    p = c.manager_hook({"hook_event_name": "UserPromptSubmit", "session_id": "sOld"},
+                       env={"WBM_HOME": str(c.home)})
+    out = json.loads(p.stdout) if p.stdout.strip() else {}
+    ctx = ((out.get("hookSpecificOutput") or {}).get("additionalContext") or "")
+    ok(ctx, f"旧 Manager 应收到失权提醒: {p.stdout[:300]}")
+    ok("接管" in ctx or "失权" in ctx or "不是当前" in ctx,
+       f"提醒内容应说明已失权: {ctx[:300]}")
 
 
 if __name__ == "__main__":

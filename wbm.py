@@ -219,6 +219,107 @@ def cmd_join(args) -> int:
     return 0
 
 
+def cmd_upgrade(args) -> int:
+    """把一个已在监管中的会话升级为 Manager，并打印接管摘要。
+
+    输出刻意写成"可以直接读的交接单"：agent 拿到这段就知道队列里有什么、
+    每个该建议怎么处理。不要求用户再去敲 wbm pending / wbm inbox。
+    """
+    sid = _session_id(args)
+    if not sid:
+        print("没有会话身份。先在当前会话 join，或用 --session 指定。", file=sys.stderr)
+        return 2
+    body = {"session": sid, "name": getattr(args, "name", None)}
+    # 还没 join 就顺手 join 进去——用户的心智是"说一句话就接管"，
+    # 不该因为漏了一步 join 就被拒绝。
+    st = call("/status")
+    ids = {s["id"] for s in (st.get("sessions") or [])} if st.get("ok") else set()
+    if sid not in ids:
+        jr = call("/join", {"session": sid,
+                            "name": getattr(args, "name", None) or sid,
+                            "kind": "manager", "policy": "agent",
+                            "cwd": os.getcwd(), "pid": os.getpid()})
+        if not jr.get("ok"):
+            print(f"接入失败：{jr.get('error')}", file=sys.stderr)
+            return 1
+        HOME.mkdir(parents=True, exist_ok=True)
+        (HOME / "me").write_text(sid, encoding="utf-8")
+        body["name"] = jr.get("name")
+
+    r = call("/manager", body)
+    if not r.get("ok"):
+        print(r.get("error"), file=sys.stderr)
+        return 1
+
+    epoch = r.get("epoch")
+    if getattr(args, "json", False):
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"已接管  session={sid}  epoch={epoch}")
+    if r.get("replaced"):
+        print(f"（此前由 {r['replaced']} 接管，它之后的裁决会被拒绝）")
+    print()
+    n = r.get("pending_count") or 0
+    print(f"待裁决 {n} 条" + ("" if n else "  —— 目前没人等你"))
+    for it in r.get("pending") or []:
+        adv = it.get("advice") or {}
+        sug = adv.get("suggested")
+        tag = {"continue": "建议放行", "stop": "建议终止",
+               "escalate": "建议升级"}.get(sug, "需你自己判断")
+        conf = adv.get("confidence")
+        print(f"  [{it['level']}] {it['ask_id']}  {it['session_name']}: {it['question']}")
+        print(f"      {tag}" + (f"（依据规则：{adv.get('reason')}）"
+                                if adv.get("reason") and conf == "rule" else ""))
+        if it.get("options"):
+            print(f"      候选：{' / '.join(it['options'])}")
+    print()
+    subs = [s for s in (r.get("sessions") or []) if s["id"] != sid]
+    if subs:
+        print(f"下属 {len(subs)} 个：")
+        for s in subs:
+            print(f"  {s['name']}  {s['state']}  policy={s['policy']}"
+                  + (f"  最近：{s['last_action']}" if s.get("last_action") else ""))
+    else:
+        print("暂无下属会话。")
+    print()
+    print("接下来这样裁决（epoch 必须带上，防止旧 Manager 的迟到操作生效）：")
+    print(f'  wbm answer <ask_id> continue --reason "理由" --epoch {epoch}')
+    print("每轮开始前用 wbm pending 刷新队列；详情见 SKILL.md「Manager 工作流」。")
+    return 0
+
+
+def cmd_pending(args) -> int:
+    """Manager 视角的待裁决队列（带建议）。"""
+    sid = _session_id(args)
+    r = call("/pending", {"session": sid})
+    if not r.get("ok"):
+        print(r.get("error"), file=sys.stderr)
+        return 1
+    if r.get("stale"):
+        print("你已不是当前 Manager（有人重新接管了）。停止裁决，避免与它对冲。",
+              file=sys.stderr)
+        return 4
+    items = r.get("pending") or []
+    if getattr(args, "json", False):
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+        return 0
+    if not items:
+        print("（队列空）")
+        return 0
+    print(f"待裁决 {len(items)} 条  epoch={r.get('epoch')}")
+    for it in items:
+        adv = it.get("advice") or {}
+        sug = adv.get("suggested")
+        tag = {"continue": "→ 继续", "stop": "→ 终止",
+               "escalate": "→ 升级"}.get(sug, "→ 需判断")
+        print(f"  {it['ask_id']} [{it['level']}] {it['session_name']} "
+              f"({it['age_sec']}s): {it['question']}  {tag}")
+        if adv.get("reason") and adv.get("confidence") == "rule":
+            print(f"      依据：{adv['reason']}")
+    return 0
+
+
 def cmd_leave(args) -> int:
     sid = _session_id(args)
     if not sid:
@@ -286,15 +387,34 @@ def cmd_direct(args) -> int:
 
 
 def cmd_answer(args) -> int:
+    # 带 --epoch 说明是 Manager 在裁，不带才是人工直接裁。
+    # 这个归属要记对：审计时"谁拍板的"比"拍板成什么"更重要，
+    # 全记成 human 就分不出到底是模型自作主张还是人下的令。
+    has_epoch = getattr(args, "epoch", None) is not None
     body = {
         "ask_id": args.ask_id,
         "decision": args.decision,
         "reason": args.reason or "",
-        "by": args.by or "human",
+        "by": args.by or ("manager" if has_epoch else "human"),
     }
+    # 只有显式给了 --epoch 才做代际校验。人工裁决不带，永远有权覆盖——
+    # 人是最后的兜底，不该被"你不是当前 Manager"挡住。
+    if has_epoch:
+        body["epoch"] = args.epoch
+        # 同时报上自己是谁。只比 epoch 数字的话，任何会话抄到当前 epoch
+        # 就能裁决；带上 session 才能确认"确实是当前 Manager 本人在裁"。
+        body["session"] = _session_id(args)
+
     r = call("/answer", body)
     if not r.get("ok"):
-        print(r.get("error"), file=sys.stderr)
+        err = r.get("error") or ""
+        if "stale" in err:
+            print(f"裁决被拒：你手里的 epoch 已过期"
+                  f"（当前 epoch={r.get('current_epoch')}，"
+                  f"Manager={r.get('current_manager')}）。"
+                  f"先跑 wbm pending 确认自己是否仍被授权。", file=sys.stderr)
+            return 4
+        print(err, file=sys.stderr)
         return 1
     print(f"已裁决 {args.ask_id} -> {args.decision}")
     return 0
@@ -809,8 +929,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("ask_id")
     p.add_argument("decision", choices=["continue", "stop", "escalate"])
     p.add_argument("--reason", default="")
-    p.add_argument("--by", default="human")
+    p.add_argument("--by", default=None,
+                   help="手动指定归属（manager/human）。默认按有无 --epoch 推断")
+    p.add_argument("--epoch", type=int, default=None,
+                   help="Manager 用：带上接管时的 epoch，过期会被拒，防止旧 Manager 对冲")
     p.set_defaults(fn=cmd_answer)
+
+    p = sub.add_parser("upgrade", help="把当前会话升级为 Manager（接管）")
+    p.add_argument("--name", default=None, help="接管后的显示名")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_upgrade)
+
+    p = sub.add_parser("pending", help="Manager：待裁决队列（带建议）")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_pending)
 
     p = sub.add_parser("report", help="上报进度")
     p.add_argument("message")

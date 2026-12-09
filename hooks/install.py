@@ -20,7 +20,10 @@ import sys
 from pathlib import Path
 
 HOOK_SCRIPT = Path(__file__).resolve().parent / "wbm_hook.py"
+# 第二个钩子：把待裁决注入 Manager 会话的上下文，让它不用被提醒就看得见队列
+MANAGER_SCRIPT = Path(__file__).resolve().parent / "wbm_manager_hook.py"
 MARKER = "wbm_hook.py"          # 用它识别"这条是我们加的"
+MANAGER_MARKER = "wbm_manager_hook.py"
 
 MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch|Agent|Task"
 
@@ -44,7 +47,8 @@ def load(path: Path) -> dict:
 
 def is_ours(entry: dict) -> bool:
     for h in entry.get("hooks") or []:
-        if MARKER in str(h.get("command") or ""):
+        cmd = str(h.get("command") or "")
+        if MARKER in cmd or MANAGER_MARKER in cmd:
             return True
     return False
 
@@ -57,6 +61,13 @@ def build_entry(strict: bool) -> dict:
     return {
         "matcher": MATCHER,
         "hooks": [{"type": "command", "command": cmd}],
+    }
+
+
+def build_manager_entry() -> dict:
+    """UserPromptSubmit 钩子：无 matcher（该事件没有工具维度）。"""
+    return {
+        "hooks": [{"type": "command", "command": f'python "{MANAGER_SCRIPT}"'}],
     }
 
 
@@ -78,21 +89,31 @@ def main() -> int:
     pre = hooks.get("PreToolUse")
     if not isinstance(pre, list):
         pre = []
+    ups = hooks.get("UserPromptSubmit")
+    if not isinstance(ups, list):
+        ups = []
 
     # 先摘掉旧的 wbm 条目，保证幂等
     pre = [e for e in pre if not is_ours(e)]
+    ups = [e for e in ups if not is_ours(e)]
 
     if uninstall:
         if pre:
             hooks["PreToolUse"] = pre
         else:
             hooks.pop("PreToolUse", None)
+        if ups:
+            hooks["UserPromptSubmit"] = ups
+        else:
+            hooks.pop("UserPromptSubmit", None)
         if not hooks:
             cfg.pop("hooks", None)
         action = "移除"
     else:
         pre.append(build_entry(strict))
         hooks["PreToolUse"] = pre
+        ups.append(build_manager_entry())
+        hooks["UserPromptSubmit"] = ups
         action = "安装"
 
     pretty = json.dumps(cfg, ensure_ascii=False, indent=2)
@@ -100,6 +121,7 @@ def main() -> int:
     print(f"目标文件：{path}")
     print(f"模式：{action}" + ("（严格）" if strict and not uninstall else ""))
     print(f"hook 脚本：{HOOK_SCRIPT}")
+    print(f"注入脚本：{MANAGER_SCRIPT}")
     print()
     print("--- 变更后的 hooks 段 ---")
     print(json.dumps(cfg.get("hooks") or {}, ensure_ascii=False, indent=2))
