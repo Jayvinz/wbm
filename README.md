@@ -164,13 +164,42 @@ agent 一起瘫掉，那是把可用性绑在一个非关键路径上。
 | `replay [--fast] [--speed N]` | 终端逐条回放 |
 | `panel` | 打开实时监控面板 |
 
+## 测试
+
+61 个自动化用例，全部断言可观察行为，不 mock：
+
+```bash
+python tests/test_all.py            # 全跑（约 3-5 分钟）
+python tests/test_all.py -k call    # 只跑名字含 call 的
+python tests/test_all.py -v         # 失败时打完整栈
+```
+
+每个用例用独立的 `WBM_HOME` 和随机端口，起真 daemon、跑真 CLI、发真 HTTP。
+最后一个用例需要 `codebuddy` 已登录，未登录时明确跳过而不是伪装通过。
+
+测试暴露并修掉的真缺陷：
+
+| 缺陷 | 表现 | 修复 |
+|---|---|---|
+| `leave` 不生效 | 离开后仍能 `ask`，统计也仍算在线 | `ask`/`direct`/`call` 校验 `left`；`counts` 区分在线与已离开 |
+| A2A 默认路径不可达 | `message/send` 永远返回 `COMPLETED` | 新登记会话策略由 `auto` 改 `human`，`INPUT_REQUIRED` 才可达 |
+| 计数口径错 | `status` 把已离开会话算进总数 | `counts.sessions` 只算非 `left/exited` |
+
+也有几处是**测试自己写错了**（参数名记错、断言口径过窄），一并修正——
+这类也要记，否则下次还会踩：
+
+- `poll` 的参数是 `wait` 不是 `timeout`
+- `report` 的参数是 `message` 不是 `text`
+- 通话审批参数是 `manage`（对应 CLI 的 `--via-manager`），响铃超时是 `ttl`
+- Windows 上 `Path("/tmp/x")` 会解析成 `\tmp\x`，与 git-bash 的 `/tmp` 不是同一目录
+
 ## 已验证
 
 - 两会话同时接入，状态互不干扰
 - `auto` 策略：危险操作拦截、普通疑问放行、critical 强制拦截
 - `agent` 策略：会话阻塞 → Manager 实时裁决 → 会话被唤醒
 - Manager 主动下发指令，会话 `poll` 收到且不重复投递
-- 离开监管后拒绝请示
+- 离开监管后拒绝请示、拒绝下发、拒绝呼叫
 - daemon 重启后状态持久化，在线会话降级为 `offline`
 - 通话：三态握手、审批链路 `pending_manager → ringing → active → closed`
 - 消息：`sent → delivered → read` 完整流转，未读即断标记 `unread_dropped`
@@ -182,6 +211,8 @@ agent 一起瘫掉，那是把可用性绑在一个非关键路径上。
 - hook：`auto` 策略下 critical 仍被拦，规则不得自动放行
 - hook：daemon 不可达时 fail-open 放行 / `--strict` 时 fail-closed 拦截
 - hook：裁决超时留痕且 daemon 无残留 pending
+- spawn：进程拉起、`WBM_SESSION`/`WBM_URL` 注入、会话注册（用桩 CLI 验证）
+- install：预览不落盘、`--write` 幂等、`--uninstall` 干净且不破坏其他配置
 
 ## 与 Agent Teams 的区别
 

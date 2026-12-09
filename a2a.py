@@ -264,13 +264,19 @@ def _message_send(params: dict, store) -> dict:
     with store.lock:
         sess = store.sessions.get(session) if session else None
         if sess is None:
-            # 未注册的调用方：按受管会话自动登记，便于后续统一查看
+            # 未注册的调用方：按受管会话自动登记，便于后续统一查看。
+            #
+            # 策略必须是 human 而不是 auto：A2A 的语义是"任务挂起，由外部客户端
+            # 通过 tasks/get 轮询、用 message/send 带 taskId 答复"。若默认 auto，
+            # 规则引擎会立刻放行，message/send 永远返回 COMPLETED，
+            # INPUT_REQUIRED 这条 A2A 核心状态在默认路径下不可达。
             sid = session or f"a2a_{uuid.uuid4().hex[:8]}"
             sess = {
                 "id": sid, "name": sid, "kind": "worker", "state": "blocked",
-                "policy": "auto", "cwd": "", "pid": 0,
+                "policy": "human", "cwd": "", "pid": 0,
                 "joined_at": time.time(), "last_seen": time.time(),
                 "last_action": question[:120], "asks_total": 0, "pending": [],
+                "source": "a2a",
             }
             store.sessions[sid] = sess
             session = sid

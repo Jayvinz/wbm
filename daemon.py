@@ -235,6 +235,9 @@ def op_direct(body: dict) -> dict:
                     break
         if not s:
             return {"ok": False, "error": f"no such session: {target}"}
+        # 给已离开的会话下发指令没有意义，投递了也没人 poll，只会积压
+        if s.get("state") in ("left", "exited"):
+            return {"ok": False, "error": f"会话 {s.get('name') or target} 已离开监管"}
         item = {
             "id": new_id("d"),
             "text": text,
@@ -265,6 +268,10 @@ def op_ask(body: dict) -> dict:
         s = STORE.sessions.get(sid)
         if not s:
             return {"ok": False, "error": "unknown session, please join first"}
+        # 已离开监管的会话不能再请示 —— 否则 leave 形同虚设
+        if s.get("state") in ("left", "exited"):
+            return {"ok": False,
+                    "error": "已离开监管，请先重新 join 后再请示"}
         ask = {
             "id": new_id("a"),
             "session": sid,
@@ -378,9 +385,14 @@ def op_status(body: dict) -> dict:
             "pending_asks": pending,
             "calls": live_calls,
             "counts": {
-                "sessions": len(sessions),
+                # sessions 只算在册（非 left/exited）的会话。
+                # 离开的会话保留在 store 里供事后查，但不该计入在线数，
+                # 否则 status 第一行的"会话 N"会把已离开的一直算进去。
+                "sessions": sum(1 for s in sessions
+                                if s.get("state") not in ("left", "exited")),
                 "active": sum(1 for s in sessions if s.get("state") in ("idle", "working", "blocked")),
                 "blocked": sum(1 for s in sessions if s.get("state") == "blocked"),
+                "left": sum(1 for s in sessions if s.get("state") == "left"),
                 "pending_asks": len(pending),
                 "calls": len(live_calls),
             },

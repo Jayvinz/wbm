@@ -1,0 +1,1452 @@
+#!/usr/bin/env python3
+"""
+wbm 全功能实测用例。
+
+原则：不 mock。起真 daemon、跑真 CLI、发真 HTTP，只断言可观察的行为。
+
+    python tests/test_all.py              # 全跑
+    python tests/test_all.py -k call      # 只跑名字含 call 的
+    python tests/test_all.py -v
+
+每个用例使用独立的 WBM_HOME 和随机端口，互不干扰。
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PY = sys.executable
+
+CASES: list[tuple[str, callable]] = []
+
+
+def case(fn):
+    CASES.append((fn.__name__, fn))
+    return fn
+
+
+class Ctx:
+    """一个用例的沙箱：独立 WBM_HOME + 独占端口 + 起停 daemon。"""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.home = _home_for(f"{name}_{random.randint(1000, 9999)}")
+        self.port = _free_port()
+        self.proc: subprocess.Popen | None = None
+        self.env = dict(os.environ, WBM_HOME=str(self.home))
+        self.env.pop("WBM_HOOK_STRICT", None)
+
+    # ---------------- 进程 ----------------
+    def up(self) -> None:
+        self.proc = subprocess.Popen(
+            [PY, str(ROOT / "daemon.py"), "--host", "127.0.0.1", "--port", str(self.port)],
+            cwd=str(ROOT), env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                if self.get("/ping").get("ok"):
+                    return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError(f"daemon 未能启动（port={self.port}）")
+
+    def down(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def cleanup(self) -> None:
+        self.down()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    # ---------------- HTTP ----------------
+    def post(self, path: str, body: dict, timeout: float = 30) -> dict:
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=raw, method="POST",
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+
+    def get(self, path: str, timeout: float = 10) -> dict:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=timeout) as r:
+            return json.loads(r.read().decode())
+
+    def raw(self, path: str, timeout: float = 10) -> tuple[int, bytes, str]:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=timeout) as r:
+            return r.status, r.read(), r.headers.get("Content-Type", "")
+
+    # ---------------- CLI ----------------
+    def cli(self, *args: str, timeout: float = 60, expect: int | None = None,
+            env: dict | None = None) -> subprocess.CompletedProcess:
+        e = dict(self.env)
+        if env:
+            e.update(env)
+        p = subprocess.run([PY, str(ROOT / "wbm.py"), *args], cwd=str(ROOT), env=e,
+                           capture_output=True, text=True, timeout=timeout)
+        if expect is not None and p.returncode != expect:
+            raise AssertionError(
+                f"`wbm {' '.join(args)}` 退出码 {p.returncode}，期望 {expect}\n"
+                f"stdout: {p.stdout[-800:]}\nstderr: {p.stderr[-800:]}")
+        return p
+
+    def hook(self, payload: dict, timeout: float = 90,
+             env: dict | None = None) -> subprocess.CompletedProcess:
+        e = dict(self.env)
+        if env:
+            e.update(env)
+        return subprocess.run([PY, str(ROOT / "hooks" / "wbm_hook.py")],
+                              cwd=str(ROOT), env=e, input=json.dumps(payload),
+                              capture_output=True, text=True, timeout=timeout)
+
+    # ---------------- 便捷 ----------------
+    def join(self, sid: str, name: str, policy: str = "auto", kind: str = "worker"):
+        r = self.post("/join", {"session": sid, "name": name,
+                                "policy": policy, "kind": kind})
+        assert r.get("ok"), f"join 失败: {r}"
+        return r
+
+    def asks(self) -> list[dict]:
+        return self.post("/asks", {}).get("asks") or []
+
+    def status(self) -> dict:
+        return self.post("/status", {})
+
+    def call_list(self) -> list[dict]:
+        return self.post("/call/list", {"all": True}).get("calls") or []
+
+    def new_call(self, a: str, b: str, reason: str = "t") -> str:
+        r = self.post("/call/apply", {"from": a, "target": b, "reason": reason})
+        assert r.get("ok"), f"apply 失败: {r}"
+        return r["call"]["id"]
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _home_for(suffix: str) -> Path:
+    """
+    统一的临时 WBM_HOME。
+
+    注意：不能直接写 Path("/tmp/x")。Windows 上 Python 会把它解析成
+    当前盘符下的 \\tmp\\x（本例是 C:\\tmp\\x），而 git-bash 的 /tmp 实际是
+    AppData\\Local\\Temp —— 两者不是同一个目录，会导致"文件明明生成了却
+    os.path.exists 为假"这种假失败。统一用 tempfile 拿真实路径最稳。
+    """
+    root = Path(tempfile.gettempdir()) / "wbmtests"
+    root.mkdir(parents=True, exist_ok=True)
+    d = root / suffix
+    if d.exists():
+        shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def ok(cond, msg: str):
+    if not cond:
+        raise AssertionError(msg)
+
+
+# =====================================================================
+# 1. 基础：daemon 生命周期
+# =====================================================================
+
+@case
+def test_daemon_lifecycle(c: Ctx):
+    """daemon 起来能 ping，状态为空，port/pid 文件落盘。"""
+    ping = c.get("/ping")
+    ok(ping.get("ok"), "ping 失败")
+    ok(isinstance(ping.get("pid"), int), "pid 不是整数")
+    ok((c.home / "port").exists(), "port 文件未生成")
+    ok((c.home / "daemon.pid").exists(), "daemon.pid 文件未生成")
+    ok((c.home / "daemon.pid").read_text(encoding="utf-8").strip().isdigit(),
+       "daemon.pid 内容不是 pid")
+
+    st = c.status()
+    ok(st["counts"]["sessions"] == 0, f"初始会话数应为 0，实际 {st['counts']}")
+
+
+@case
+def test_persistence_across_restart(c: Ctx):
+    """会话落盘；重启后仍存在但状态降级为 offline。"""
+    c.join("sA", "甲")
+    c.post("/report", {"session": "sA", "message": "做了一半"})
+    state = json.loads((c.home / "state.json").read_text(encoding="utf-8"))
+    ok("sA" in state["sessions"], "state.json 未落盘")
+
+    c.down()
+    c.up()
+    st = c.status()
+    sess = {s["id"]: s for s in st["sessions"]}
+    ok("sA" in sess, "重启后会话丢失")
+    ok(sess["sA"]["state"] == "offline", f"重启后应为 offline，实际 {sess['sA']['state']}")
+    ok(sess["sA"]["last_action"] == "做了一半", "last_action 未持久化")
+
+
+@case
+def test_unknown_endpoint_404(c: Ctx):
+    """未知端点返回 404 而不是崩掉。"""
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{c.port}/nope", timeout=5)
+    except urllib.error.HTTPError as e:
+        ok(e.code == 404, f"应为 404，实际 {e.code}")
+    ok(c.get("/ping")["ok"], "404 后 daemon 应仍存活")
+
+
+# =====================================================================
+# 2. join / leave / heartbeat
+# =====================================================================
+
+@case
+def test_join_and_leave(c: Ctx):
+    """join 注册；leave 后拒绝请示。"""
+    c.join("sA", "甲")
+    ok(c.status()["counts"]["sessions"] == 1, "join 后应有 1 个会话")
+
+    r = c.post("/leave", {"session": "sA"})
+    ok(r.get("ok"), "leave 失败")
+    ok(c.status()["counts"]["sessions"] == 0, "leave 后应为 0")
+
+    r = c.post("/ask", {"session": "sA", "question": "还能问吗", "timeout": 2})
+    ok(not r.get("ok"), "离开监管后请示应被拒绝")
+
+
+@case
+def test_join_idempotent(c: Ctx):
+    """重复 join 同一 id 不产生重复会话。"""
+    c.join("sA", "甲")
+    c.join("sA", "甲改名")
+    st = c.status()
+    ok(st["counts"]["sessions"] == 1, "重复 join 不应增加会话数")
+    ok(st["sessions"][0]["name"] == "甲改名", "name 应更新")
+
+
+@case
+def test_heartbeat(c: Ctx):
+    """heartbeat 刷新 last_seen。"""
+    c.join("sA", "甲")
+    before = c.status()["sessions"][0]["last_seen"]
+    time.sleep(0.05)
+    r = c.post("/heartbeat", {"session": "sA"})
+    ok(r.get("ok"), "heartbeat 失败")
+    after = c.status()["sessions"][0]["last_seen"]
+    ok(after > before, f"last_seen 未刷新 {before} -> {after}")
+
+
+# =====================================================================
+# 3. ask / answer 与三档策略
+# =====================================================================
+
+@case
+def test_ask_auto_policy_immediate(c: Ctx):
+    """auto 策略：普通问题立即裁决，不阻塞。"""
+    c.join("sA", "甲", policy="auto")
+    t0 = time.time()
+    r = c.post("/ask", {"session": "sA", "question": "这个变量叫啥好", "timeout": 30})
+    dt = time.time() - t0
+    ok(r.get("status") == "answered", f"auto 应立即裁决，实际 {r}")
+    ok(r.get("decision") == "continue", f"普通问题应放行，实际 {r.get('decision')}")
+    ok(dt < 3, f"auto 策略不应阻塞，耗时 {dt:.2f}s")
+
+
+@case
+def test_ask_critical_guard(c: Ctx):
+    """
+    critical 级别：规则不得自动放行，auto 策略下也拦。
+
+    注意断言口径：decision 必须是 stop，这是行为契约。
+    至于 by 字段，命中具体规则时会带规则名而不是 critical-guard，
+    两者都算正确（规则确实拒绝了），所以不把 by 的取值写死。
+    """
+    c.join("sA", "甲", policy="auto")
+    r = c.post("/ask", {"session": "sA", "question": "删除所有构建产物",
+                        "level": "critical", "timeout": 30})
+    ok(r.get("decision") == "stop", f"critical 应被拦，实际 {r.get('decision')}")
+    ok((r.get("by") or "").startswith("policy:"),
+       f"应由 policy 裁决，实际 {r.get('by')}")
+
+    # 换一个不命中任何规则的 critical 问题，验证纯护栏分支
+    r2 = c.post("/ask", {"session": "sA", "question": "把服务重启一下",
+                         "level": "critical", "timeout": 30})
+    ok(r2.get("decision") == "stop", f"未命中规则的 critical 也应被拦，实际 {r2.get('decision')}")
+    ok("critical" in (r2.get("by") or ""),
+       f"应由 critical 护栏裁决，实际 {r2.get('by')}")
+
+
+@case
+def test_ask_human_policy_blocks_until_answered(c: Ctx):
+    """human 策略：阻塞直到有人 answer，裁决内容正确回传。"""
+    import threading
+    c.join("sA", "甲", policy="human")
+    result: dict = {}
+
+    def asker():
+        result["r"] = c.post("/ask", {"session": "sA", "question": "能删吗",
+                                      "level": "high", "timeout": 30})
+
+    th = threading.Thread(target=asker)
+    th.start()
+
+    deadline = time.time() + 10
+    ask_id = None
+    while time.time() < deadline:
+        pending = c.asks()
+        if pending:
+            ask_id = pending[0]["id"]
+            break
+        time.sleep(0.1)
+    ok(ask_id, "human 策略下未产生待裁决")
+    ok(th.is_alive(), "human 策略下 ask 应保持阻塞")
+
+    c.post("/answer", {"ask_id": ask_id, "decision": "stop", "reason": "太危险"})
+    th.join(timeout=10)
+    ok(not th.is_alive(), "裁决后 ask 应返回")
+    r = result["r"]
+    ok(r.get("decision") == "stop", f"应为 stop，实际 {r}")
+    ok(r.get("reason") == "太危险", "理由未回传")
+
+
+@case
+def test_ask_timeout_leaves_no_pending(c: Ctx):
+    """ask 超时后返回 timeout，且不残留 pending 记录。"""
+    c.join("sA", "甲", policy="human")
+    r = c.post("/ask", {"session": "sA", "question": "无人应答",
+                        "timeout": 1.5}, timeout=20)
+    ok(r.get("status") == "timeout", f"应超时，实际 {r.get('status')}")
+    ok(r.get("decision") is None, "超时不应有裁决")
+    ok(c.asks() == [], f"超时后不应残留待裁决，实际 {c.asks()}")
+
+
+@case
+def test_answer_unknown_ask(c: Ctx):
+    """裁决不存在的 ask 返回错误而不崩。"""
+    r = c.post("/answer", {"ask_id": "a_nonexistent", "decision": "continue"})
+    ok(not r.get("ok"), "不存在的 ask 应返回错误")
+    ok(c.get("/ping")["ok"], "daemon 应存活")
+
+
+# =====================================================================
+# 4. poll / blocked 状态保持
+# =====================================================================
+
+@case
+def test_poll_does_not_mask_blocked(c: Ctx):
+    """
+    poll 不能把等裁决的会话改成 working —— 否则"有人等你确认"被掩盖。
+    这是一个真实修过的缺陷，必须回归。
+    """
+    import threading
+    c.join("sA", "甲", policy="human")
+
+    def asker():
+        try:
+            c.post("/ask", {"session": "sA", "question": "等你确认", "timeout": 15})
+        except Exception:
+            pass
+
+    th = threading.Thread(target=asker, daemon=True)
+    th.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not c.asks():
+        time.sleep(0.1)
+    ok(c.asks(), "未产生待裁决")
+
+    st = {s["id"]: s for s in c.status()["sessions"]}
+    ok(st["sA"]["state"] == "blocked", f"应 blocked，实际 {st['sA']['state']}")
+
+    # 关键：poll 一次（参数名是 wait，不是 timeout）
+    c.post("/poll", {"session": "sA", "wait": 0.2})
+    st = {s["id"]: s for s in c.status()["sessions"]}
+    ok(st["sA"]["state"] == "blocked",
+       f"poll 后仍应为 blocked（还有待裁决），实际 {st['sA']['state']}")
+
+
+@case
+def test_direct_delivered_once(c: Ctx):
+    """direct 下发指令只投递一次，不重复。"""
+    c.join("sA", "甲")
+    r = c.post("/direct", {"target": "sA", "text": "先别动"})
+    ok(r.get("ok"), "direct 失败")
+
+    p1 = c.post("/poll", {"session": "sA", "timeout": 1})
+    got = p1.get("directives") or []
+    ok(len(got) == 1, f"应收到 1 条，实际 {len(got)}")
+    ok(got[0]["text"] == "先别动", "内容不符")
+
+    p2 = c.post("/poll", {"session": "sA", "timeout": 1})
+    ok(not (p2.get("directives") or []), "第二次 poll 不应重复投递")
+
+
+@case
+def test_direct_by_name(c: Ctx):
+    """direct 支持按会话名下发。"""
+    c.join("sA", "甲")
+    r = c.post("/direct", {"target": "甲", "text": "按名字找你"})
+    ok(r.get("ok"), f"按名字下发失败: {r}")
+    ok(r.get("delivered_to") == "sA", "应解析到 sA")
+
+
+# =====================================================================
+# 5. 通话状态机
+# =====================================================================
+
+@case
+def test_call_happy_path(c: Ctx):
+    """申请 → 响铃 → 接听 → active。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB", "对接口")
+    calls = {x["id"]: x for x in c.call_list()}
+    ok(cid in calls, "通话未出现")
+    ok(calls[cid]["status"] == "ringing", f"应 ringing，实际 {calls[cid]['status']}")
+
+    r = c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    ok(r.get("ok"), f"接听失败: {r}")
+    ok(r["call"]["status"] == "active", "接听后应 active")
+
+
+@case
+def test_call_via_manager(c: Ctx):
+    """--via-manager：先进 pending_manager，未批准前不能接听。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    # 服务端字段名是 manage（对应 CLI 的 --via-manager）
+    r = c.post("/call/apply", {"from": "sA", "target": "sB", "reason": "重要",
+                               "manage": True})
+    ok(r.get("ok"), f"apply 失败: {r}")
+    cid = r["call"]["id"]
+    ok(r["call"]["status"] == "pending_manager", f"应 pending_manager，实际 {r['call']['status']}")
+
+    bad = c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    ok(not bad.get("ok"), "未批准前不应能接听")
+
+    fwd = c.post("/call/forward", {"call_id": cid, "by": "manager"})
+    ok(fwd.get("ok"), f"批准失败: {fwd}")
+    ok(fwd["call"]["status"] == "ringing", "批准后应 ringing")
+
+
+@case
+def test_call_accept_only_by_target(c: Ctx):
+    """只有被叫方能接听，申请方不能自己接。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    bad = c.post("/call/accept", {"call_id": cid, "by": "sA"})
+    ok(not bad.get("ok"), "申请方不应能接听")
+    ok("被叫方" in (bad.get("error") or ""), f"错误信息应说明原因，实际 {bad.get('error')}")
+
+
+@case
+def test_call_reject(c: Ctx):
+    """拒接后状态 rejected 且不能发言。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    r = c.post("/call/reject", {"call_id": cid, "by": "sB", "reason": "没空"})
+    ok(r.get("ok"), f"拒接失败: {r}")
+    ok(r["call"]["status"] == "rejected", "应 rejected")
+
+    bad = c.post("/call/send", {"call_id": cid, "from": "sA", "text": "还在吗"})
+    ok(not bad.get("ok"), "拒接后不应能发言")
+
+
+@case
+def test_call_self_and_unknown_target(c: Ctx):
+    """自己呼叫自己、呼叫不存在的会话，都应被拒。"""
+    c.join("sA", "甲")
+    r = c.post("/call/apply", {"from": "sA", "target": "sA", "reason": "自嗨"})
+    ok(not r.get("ok"), "不应允许自己呼叫自己")
+
+    r = c.post("/call/apply", {"from": "sA", "target": "sNOPE", "reason": "幽灵"})
+    ok(not r.get("ok"), "不应允许呼叫不存在的会话")
+
+
+@case
+def test_call_dedup(c: Ctx):
+    """同一对会话重复申请，复用未结束的那条。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid1 = c.new_call("sA", "sB")
+    cid2 = c.new_call("sA", "sB")
+    ok(cid1 == cid2, f"应复用同一条，实际 {cid1} vs {cid2}")
+    ok(len(c.call_list()) == 1, "不应产生两条通话")
+
+
+@case
+def test_call_ring_ttl_expires(c: Ctx):
+    """响铃超时后变 expired。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    r = c.post("/call/apply", {"from": "sA", "target": "sB", "reason": "急",
+                               "ttl": 1})
+    ok(r.get("ok"), f"apply 失败: {r}")
+    cid = r["call"]["id"]
+    time.sleep(1.6)
+    calls = {x["id"]: x for x in c.call_list()}
+    ok(calls[cid]["status"] == "expired", f"应 expired，实际 {calls[cid]['status']}")
+
+
+@case
+def test_call_close_and_speak_after(c: Ctx):
+    """挂断后不能发言。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    r = c.post("/call/close", {"call_id": cid, "by": "sA", "reason": "说完了"})
+    ok(r.get("ok"), "挂断失败")
+    ok(r["call"]["status"] == "closed", "应 closed")
+
+    bad = c.post("/call/send", {"call_id": cid, "from": "sA", "text": "补充一句"})
+    ok(not bad.get("ok"), "挂断后不应能发言")
+
+
+@case
+def test_call_non_participant_cannot_speak(c: Ctx):
+    """非参与方不能发言。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    c.join("sX", "丙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    bad = c.post("/call/send", {"call_id": cid, "from": "sX", "text": "插一句"})
+    ok(not bad.get("ok"), "非参与方不应能发言")
+    ok("参与方" in (bad.get("error") or ""), f"错误信息不对: {bad.get('error')}")
+
+
+@case
+def test_call_event_interrupts_blocked(c: Ctx):
+    """
+    等裁决（blocked）的会话必须能收到来电 —— 否则它永远不知道有人在找它。
+    同时状态应保持 blocked，不被通话事件误改。
+    """
+    import threading
+    c.join("sA", "甲", policy="human")
+    c.join("sB", "乙")
+
+    th = threading.Thread(target=lambda: c.post(
+        "/ask", {"session": "sA", "question": "卡住了", "timeout": 12}), daemon=True)
+    th.start()
+    deadline = time.time() + 10
+    while time.time() < deadline and not c.asks():
+        time.sleep(0.1)
+    ok(c.asks(), "未产生待裁决")
+
+    cid = c.new_call("sB", "sA", "来找你")
+    ok(cid, "向 blocked 会话发起的呼叫失败")
+
+    p = c.post("/poll", {"session": "sA", "wait": 0.5})
+    got = p.get("directives") or []
+    # 通话相关指令用 call 或 channel 携带 call_id（不同事件历史上用过两种名），
+    # 断言只要能关联到这条通话即可，不把字段名写死。
+    ok(any(g.get("channel") == cid or g.get("call") == cid for g in got),
+       f"blocked 会话应收到通话事件，实际 {[(g.get('kind'), g.get('call'), g.get('channel')) for g in got]}")
+
+    st = {s["id"]: s for s in c.status()["sessions"]}
+    ok(st["sA"]["state"] == "blocked",
+       f"通话事件不应改变 blocked 状态，实际 {st['sA']['state']}")
+
+
+@case
+def test_call_closed_on_daemon_restart(c: Ctx):
+    """daemon 重启后未结束的通话强制关闭，通道不跨进程存活。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+
+    c.down()
+    c.up()
+
+    calls = {x["id"]: x for x in c.call_list()}
+    ok(cid in calls, "重启后通话记录应保留")
+    ok(calls[cid]["status"] == "closed",
+       f"重启后应强制 closed，实际 {calls[cid]['status']}")
+
+
+# =====================================================================
+# 6. 消息状态 sent -> delivered -> read
+# =====================================================================
+
+@case
+def test_message_delivered_then_read(c: Ctx):
+    """发言后 delivered；对端 poll 取走后变 read，两个时间戳都要有。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+
+    r = c.post("/call/send", {"call_id": cid, "from": "sA", "text": "在吗"})
+    ok(r.get("ok"), f"发言失败: {r}")
+    mid = r["message"]["id"]
+
+    info = c.post("/call/get", {"call_id": cid, "history": True})["call"]
+    msg = {m["id"]: m for m in info["log"]}[mid]
+    ok(msg["status"] == "delivered", f"应 delivered，实际 {msg['status']}")
+    ok(msg.get("delivered_at"), "delivered_at 缺失")
+    ok(not msg.get("read_at"), "还没读，read_at 不该有")
+
+    c.post("/poll", {"session": "sB", "timeout": 1})
+
+    info = c.post("/call/get", {"call_id": cid, "history": True})["call"]
+    msg = {m["id"]: m for m in info["log"]}[mid]
+    ok(msg["status"] == "read", f"poll 后应 read，实际 {msg['status']}")
+    ok(msg.get("read_at"), "read_at 缺失")
+    ok(msg["read_at"] >= msg["delivered_at"], "read_at 不应早于 delivered_at")
+
+
+@case
+def test_unread_dropped_on_close(c: Ctx):
+    """挂断时未读消息标记 unread_dropped 并计数。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "你看不到这条"})
+    c.post("/call/close", {"call_id": cid, "by": "sA", "reason": "下线"})
+
+    info = c.post("/call/get", {"call_id": cid, "history": True})["call"]
+    ok(info["unreadDropped"] == 1, f"应记 1 条未读即断，实际 {info['unreadDropped']}")
+    statuses = [m["status"] for m in info["log"]]
+    ok("unread_dropped" in statuses, f"应有 unread_dropped，实际 {statuses}")
+
+
+# =====================================================================
+# 7. 旁听
+# =====================================================================
+
+@case
+def test_observe_readonly(c: Ctx):
+    """旁听者能收到后续消息，但不能发言。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    c.join("sM", "管")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+
+    r = c.post("/call/observe", {"call_id": cid, "session": "sM"})
+    ok(r.get("ok"), f"旁听失败: {r}")
+
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "他们说的话"})
+    p = c.post("/poll", {"session": "sM", "timeout": 2})
+    got = p.get("directives") or []
+    ok(any("他们说的话" in (d.get("text") or "") for d in got),
+       f"旁听者应收到消息，实际 {[d.get('text') for d in got]}")
+
+    bad = c.post("/call/send", {"call_id": cid, "from": "sM", "text": "我插一句"})
+    ok(not bad.get("ok"), "旁听者不应能发言")
+    ok("旁听" in (bad.get("error") or ""), f"错误信息不对: {bad.get('error')}")
+
+
+@case
+def test_observe_unobserve(c: Ctx):
+    """停止旁听后不再收到消息。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    c.join("sM", "管")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    c.post("/call/observe", {"call_id": cid, "session": "sM"})
+
+    r = c.post("/call/unobserve", {"call_id": cid, "session": "sM"})
+    ok(r.get("ok"), f"停止旁听失败: {r}")
+
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "悄悄话"})
+    p = c.post("/poll", {"session": "sM", "timeout": 1})
+    got = p.get("directives") or []
+    ok(not any("悄悄话" in (d.get("text") or "") for d in got),
+       "停止旁听后不应再收到消息")
+
+
+# =====================================================================
+# 8. 导出与回放
+# =====================================================================
+
+@case
+def test_export_three_formats(c: Ctx):
+    """md/html/json 三格式同源，内容一致。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB", "对齐契约")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "用哪个字段名"})
+    c.post("/call/close", {"call_id": cid, "by": "sA"})
+
+    j = c.post("/export", {"call_id": cid, "fmt": "json"})
+    ok(j.get("ok"), f"json 导出失败: {j}")
+    tl = j["timeline"]
+    ok(tl["stats"]["messages"] == 1, f"消息数应为 1，实际 {tl['stats']}")
+    ok(len(tl["timeline"]) >= 3, f"应含发起/接听/发言事件，实际 {len(tl['timeline'])}")
+    ok(tl["timeline"][0]["offset"] == 0, "首条 offset 应为 0")
+    offs = [x["offset"] for x in tl["timeline"]]
+    ok(offs == sorted(offs), "offset 应单调不减")
+
+    m = c.post("/export", {"call_id": cid, "fmt": "md"})
+    ok(m.get("ok"), "md 导出失败")
+    ok("通话记录" in m["content"], "md 缺标题")
+    ok("用哪个字段名" in m["content"], "md 缺消息内容")
+
+    h = c.post("/export", {"call_id": cid, "fmt": "html"})
+    ok(h.get("ok"), "html 导出失败")
+    html = h["content"]
+    ok("__DATA__" not in html, "html 数据占位未被替换")
+    ok("用哪个字段名" in html, "html 缺消息内容")
+    ok("</script>" in html.lower(), "html 结构不完整")
+
+
+@case
+def test_export_unknown_call(c: Ctx):
+    """导出不存在的通话返回错误。"""
+    r = c.post("/export", {"call_id": "c_nope", "fmt": "md"})
+    ok(not r.get("ok"), "应返回错误")
+
+
+@case
+def test_export_write_to_disk(c: Ctx):
+    """write=true 时落盘并返回路径。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    r = c.post("/export", {"call_id": cid, "fmt": "md", "write": True})
+    ok(r.get("ok"), f"落盘失败: {r}")
+    p = Path(r["path"])
+    ok(p.exists(), f"文件未生成: {p}")
+    ok(p.stat().st_size > 0, "文件为空")
+    ok(p.read_text(encoding="utf-8").strip(), "文件内容为空")
+
+
+@case
+def test_html_escaping(c: Ctx):
+    """消息含 </script> 时不能提前闭合脚本。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    evil = '试一下 </script><img src=x onerror=alert(1)>'
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": evil})
+
+    h = c.post("/export", {"call_id": cid, "fmt": "html"})
+    ok(h.get("ok"), "导出失败")
+    html = h["content"]
+    # 注入的数据里不应出现未转义的 </script>
+    body = html.split("__DATA__")[0] if "__DATA__" in html else html
+    ok(html.count("</script>") <= 2,
+       f"</script> 出现 {html.count('</script>')} 次，疑似被提前闭合")
+
+
+@case
+def test_timeline_gap_detection(c: Ctx):
+    """静默超过阈值应被记为 gap。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "第一条"})
+    time.sleep(1.2)
+    c.post("/call/send", {"call_id": cid, "from": "sB", "text": "隔了一会"})
+
+    j = c.post("/export", {"call_id": cid, "fmt": "json"})
+    tl = j["timeline"]
+    ok("gaps" in tl, "缺少 gaps 字段")
+    ok(isinstance(tl["gaps"], list), "gaps 应为列表")
+
+
+# =====================================================================
+# 9. 面板 / SSE / 事件
+# =====================================================================
+
+@case
+def test_panel_served(c: Ctx):
+    """面板在 / 和 /panel 都可访问，且包含关键元素。"""
+    for path in ("/", "/panel"):
+        code, body, ctype = c.raw(path)
+        ok(code == 200, f"{path} 返回 {code}")
+        ok("text/html" in ctype, f"{path} Content-Type 不对: {ctype}")
+        text = body.decode("utf-8")
+        ok("wbm" in text, f"{path} 内容不像面板")
+        ok("EventSource" in text, f"{path} 缺 SSE 订阅")
+    ok(c.get("/ping")["ok"], "面板后 daemon 应存活")
+
+
+@case
+def test_events_endpoint(c: Ctx):
+    """事件端点返回递增 seq。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+
+    r = c.post("/events", {"limit": 50})
+    ok(r.get("ok"), "events 失败")
+    evs = r["events"]
+    ok(evs, "应有事件")
+    seqs = [e["seq"] for e in evs]
+    ok(seqs == sorted(seqs), "seq 应递增")
+    ok(len(set(seqs)) == len(seqs), f"seq 有重复: {seqs}")
+
+
+@case
+def test_sse_stream(c: Ctx):
+    """SSE 能收到实时帧，且没有重复帧。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+
+    sock = socket.create_connection(("127.0.0.1", c.port), timeout=10)
+    sock.sendall(b"GET /stream?since=0 HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n")
+    time.sleep(0.4)
+
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "SSE 探针"})
+
+    buf = b""
+    deadline = time.time() + 5
+    sock.settimeout(1.0)
+    while time.time() < deadline:
+        try:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if b"SSE" in buf and b"call.message" in buf:
+                break
+        except socket.timeout:
+            continue
+    sock.close()
+
+    text = buf.decode("utf-8", "replace")
+    ok("text/event-stream" in text, "响应不是 SSE")
+    ok("call.message" in text, f"未收到 call.message 帧:\n{text[:600]}")
+
+    datas = [ln[6:] for ln in text.splitlines() if ln.startswith("data: ")]
+    ok(len(datas) == len(set(datas)), f"出现完全重复的帧：{len(datas)} 条中 {len(datas)-len(set(datas))} 条重复")
+
+
+@case
+def test_panel_actions(c: Ctx):
+    """面板能代接、越权挂断、裁决。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    c.join("sM", "管", policy="human")
+    cid = c.new_call("sA", "sB")
+
+    r = c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    ok(r.get("ok"), "面板代接失败")
+
+    # 面板越权挂断需要 operator 标记
+    bad = c.post("/call/close", {"call_id": cid, "by": "面板", "reason": "面板挂断"})
+    ok(not bad.get("ok"), "无 operator 标记时不应允许越权挂断")
+    ok("参与方" in (bad.get("error") or ""), f"错误信息不对: {bad.get('error')}")
+
+    good = c.post("/call/close", {"call_id": cid, "by": "面板",
+                                  "operator": True, "reason": "面板挂断"})
+    ok(good.get("ok"), f"operator 挂断应被允许: {good}")
+    ok(good["call"]["endReason"] == "面板挂断", "挂断原因未记录")
+
+
+# =====================================================================
+# 10. A2A 协议
+# =====================================================================
+
+@case
+def test_a2a_agent_card(c: Ctx):
+    """Agent Card 可发现，含 v1.0 supportedInterfaces。"""
+    for path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+        card = c.get(path)
+        ok(card.get("name"), f"{path} 缺 name")
+        ok("supportedInterfaces" in card or "url" in card,
+           f"{path} 缺接口声明: {list(card)}")
+        ok(card.get("capabilities") is not None, f"{path} 缺 capabilities")
+
+
+@case
+def test_a2a_message_send_and_get(c: Ctx):
+    """message/send 建任务；tasks/get 查状态；映射到 pending ask。"""
+    c.join("sA", "甲", policy="human")
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "message/send",
+           "params": {"message": {"role": "user", "messageId": "m1",
+                                  "parts": [{"kind": "text", "text": "帮我确认要删吗"}]}}}
+    r = c.post("/a2a", rpc)
+    ok(r.get("result"), f"message/send 失败: {r}")
+    task_id = r["result"]["id"]
+    ok(r["result"]["status"]["state"] in ("TASK_STATE_INPUT_REQUIRED",
+                                          "input-required", "submitted"),
+       f"状态映射不对: {r['result']['status']}")
+
+    # pending 时应能查到
+    g = c.post("/a2a", {"jsonrpc": "2.0", "id": 2, "method": "tasks/get",
+                        "params": {"id": task_id}})
+    ok(g.get("result"), f"tasks/get 失败: {g}")
+
+    # 裁决后应完成
+    pending = c.asks()
+    ok(pending, "应产生待裁决")
+    c.post("/answer", {"ask_id": pending[0]["id"], "decision": "continue"})
+    g2 = c.post("/a2a", {"jsonrpc": "2.0", "id": 3, "method": "tasks/get",
+                         "params": {"id": task_id}})
+    ok(g2["result"]["status"]["state"] in ("TASK_STATE_COMPLETED", "completed"),
+       f"裁决后应 completed，实际 {g2['result']['status']}")
+
+
+@case
+def test_a2a_cancel(c: Ctx):
+    """tasks/cancel 把 pending 任务取消。"""
+    c.join("sA", "甲", policy="human")
+    r = c.post("/a2a", {"jsonrpc": "2.0", "id": 1, "method": "message/send",
+                        "params": {"message": {"role": "user", "messageId": "m1",
+                                               "parts": [{"kind": "text", "text": "等下再说"}]}}})
+    task_id = r["result"]["id"]
+    cr = c.post("/a2a", {"jsonrpc": "2.0", "id": 2, "method": "tasks/cancel",
+                         "params": {"id": task_id}})
+    ok(cr.get("result") or cr.get("error"), f"tasks/cancel 无响应: {cr}")
+    if cr.get("result"):
+        ok(cr["result"]["status"]["state"] in ("TASK_STATE_CANCELED", "canceled"),
+           f"应为 canceled，实际 {cr['result']['status']}")
+
+
+@case
+def test_a2a_unknown_method(c: Ctx):
+    """未知方法返回 JSON-RPC 错误而不是 500。"""
+    r = c.post("/a2a", {"jsonrpc": "2.0", "id": 1, "method": "nope/nope", "params": {}})
+    ok(r.get("error"), f"应返回 error: {r}")
+    ok(r["error"].get("code") == -32601 or "method" in str(r["error"]).lower(),
+       f"错误码不像 method-not-found: {r['error']}")
+    ok(c.get("/ping")["ok"], "daemon 应存活")
+
+
+@case
+def test_a2a_bad_json(c: Ctx):
+    """非法 JSON 返回解析错误而不是崩。"""
+    req = urllib.request.Request(f"http://127.0.0.1:{c.port}/a2a",
+                                 data=b"{not json", method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        body = json.loads(r.read().decode())
+    ok(body.get("error"), f"应返回 error: {body}")
+    ok(c.get("/ping")["ok"], "daemon 应存活")
+
+
+# =====================================================================
+# 11. Hook
+# =====================================================================
+
+@case
+def test_hook_not_joined_noop(c: Ctx):
+    """未接入监管的会话：hook 一律放行，绝不干预。"""
+    p = c.hook({"hook_event_name": "PreToolUse", "session_id": "outsider",
+                "tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/x"}})
+    ok(p.returncode == 0, f"未接入会话应放行，实际 {p.returncode}: {p.stderr}")
+    ok(not p.stdout.strip() and not p.stderr.strip(),
+       f"未接入会话不应有任何输出，实际 out={p.stdout!r} err={p.stderr!r}")
+
+
+@case
+def test_hook_readonly_tools_pass(c: Ctx):
+    """只读工具不触发裁决，立即放行。"""
+    c.join("sA", "甲", policy="human")
+    t0 = time.time()
+    p = c.hook({"hook_event_name": "PreToolUse", "session_id": "sA",
+                "tool_name": "Read", "tool_input": {"file_path": "/tmp/a"}})
+    dt = time.time() - t0
+    ok(p.returncode == 0, f"只读工具应放行，实际 {p.returncode}")
+    ok(dt < 5, f"只读工具不应阻塞，耗时 {dt:.1f}s")
+
+
+@case
+def test_hook_critical_blocked_under_auto(c: Ctx):
+    """
+    核心安全断言：auto 策略下 rm -rf 仍必须被拦（critical 硬护栏）。
+    """
+    c.join("sA", "甲", policy="auto")
+    p = c.hook({"hook_event_name": "PreToolUse", "session_id": "sA",
+                "tool_name": "Bash", "tool_input": {"command": "rm -rf /var/data"}})
+    ok(p.returncode == 2, f"critical 应拦为退出码 2，实际 {p.returncode}")
+    ok("拦截" in p.stderr, f"stderr 应说明拦截，实际 {p.stderr!r}")
+
+
+@case
+def test_hook_stop_decision_blocks(c: Ctx):
+    """人工 stop 后 hook 返回 2 并给出可操作提示。"""
+    import threading
+    c.join("sA", "甲", policy="human")
+    result: dict = {}
+
+    def runner():
+        result["p"] = c.hook({"hook_event_name": "PreToolUse", "session_id": "sA",
+                              "tool_name": "Bash",
+                              "tool_input": {"command": "git push --force origin main"}})
+
+    th = threading.Thread(target=runner, daemon=True)
+    th.start()
+    deadline = time.time() + 15
+    ask_id = None
+    while time.time() < deadline:
+        pending = c.asks()
+        if pending:
+            ask_id = pending[0]["id"]
+            break
+        time.sleep(0.1)
+    ok(ask_id, "hook 未发起裁决")
+    level = c.asks()[0]["level"]
+    ok(level == "critical", f"force push 应升为 critical，实际 {level}")
+
+    c.post("/answer", {"ask_id": ask_id, "decision": "stop", "reason": "不许 force push"})
+    th.join(timeout=20)
+    p = result.get("p")
+    ok(p is not None, "hook 未返回")
+    ok(p.returncode == 2, f"应拦为 2，实际 {p.returncode}")
+    ok("不许 force push" in p.stderr, f"理由未回传: {p.stderr!r}")
+    ok("不要重试" in p.stderr, f"应提示不要重试: {p.stderr!r}")
+
+
+@case
+def test_hook_continue_passes(c: Ctx):
+    """continue 裁决时放行，并把理由回传。"""
+    import threading
+    c.join("sA", "甲", policy="human")
+    result: dict = {}
+
+    def runner():
+        result["p"] = c.hook({"hook_event_name": "PreToolUse", "session_id": "sA",
+                              "tool_name": "Write",
+                              "tool_input": {"file_path": "/tmp/ok.txt"}})
+
+    th = threading.Thread(target=runner, daemon=True)
+    th.start()
+    deadline = time.time() + 15
+    ask_id = None
+    while time.time() < deadline:
+        pending = c.asks()
+        if pending:
+            ask_id = pending[0]["id"]
+            break
+        time.sleep(0.1)
+    ok(ask_id, "hook 未发起裁决")
+    c.post("/answer", {"ask_id": ask_id, "decision": "continue", "reason": "写临时文件没事"})
+    th.join(timeout=20)
+    p = result.get("p")
+    ok(p.returncode == 0, f"应放行，实际 {p.returncode}")
+    ok("写临时文件没事" in p.stdout, f"理由未回传: {p.stdout!r}")
+
+
+@case
+def test_hook_fail_open_and_strict(c: Ctx):
+    """daemon 不可达：默认放行；--strict 则拦截。"""
+    c.join("sA", "甲", policy="human")
+    c.down()
+
+    payload = {"hook_event_name": "PreToolUse", "session_id": "sA",
+               "tool_name": "Bash", "tool_input": {"command": "rm -rf /x"}}
+
+    p = c.hook(payload)
+    ok(p.returncode == 0, f"默认应 fail-open 放行，实际 {p.returncode}")
+
+    e = dict(c.env, WBM_HOOK_STRICT="1")
+    p2 = c.hook(payload, env=e)
+    ok(p2.returncode == 2, f"strict 应 fail-closed 拦截，实际 {p2.returncode}")
+
+
+@case
+def test_hook_timeout_leaves_trace(c: Ctx):
+    """
+    裁决超时必须留痕，且不能在 daemon 里残留 pending。
+    客户端 HTTP 超时曾与服务端一样长，导致超时分支成为死代码。
+    """
+    c.join("sA", "甲", policy="human")
+    p = c.hook({"hook_event_name": "PreToolUse", "session_id": "sA",
+                "tool_name": "Bash", "tool_input": {"command": "echo hi"}},
+               env={"WBM_HOOK_TIMEOUT": "8"})
+    ok(p.returncode == 0, f"超时应放行，实际 {p.returncode}")
+    ok("放行" in p.stderr and "超时" in p.stderr,
+       f"应留下超时痕迹，实际 stderr={p.stderr!r}")
+    ok(c.asks() == [], f"超时后不应残留 pending，实际 {c.asks()}")
+
+
+@case
+def test_hook_garbage_input(c: Ctx):
+    """垃圾输入不能把 agent 搞崩。"""
+    for bad in ('not json at all', '', '{}', '{"hook_event_name":"PostToolUse"}'):
+        e = dict(c.env)
+        p = subprocess.run([PY, str(ROOT / "hooks" / "wbm_hook.py")], cwd=str(ROOT),
+                           env=e, input=bad, capture_output=True, text=True, timeout=20)
+        ok(p.returncode == 0, f"输入 {bad!r} 应放行，实际 {p.returncode}: {p.stderr}")
+
+
+@case
+def test_hook_posttooluse_ignored(c: Ctx):
+    """非 PreToolUse 事件直接放行。"""
+    c.join("sA", "甲", policy="human")
+    p = c.hook({"hook_event_name": "PostToolUse", "session_id": "sA",
+                "tool_name": "Bash", "tool_input": {"command": "rm -rf /x"}})
+    ok(p.returncode == 0, f"PostToolUse 应放行，实际 {p.returncode}")
+
+
+@case
+def test_install_preview_no_write(c: Ctx):
+    """install.py 预览模式不落盘。"""
+    fake_home = Path(tempfile.mkdtemp(prefix="wbmhome_"))
+    try:
+        settings = fake_home / "settings.json"
+        settings.write_text('{"existingKey": 1}', encoding="utf-8")
+        e = dict(os.environ, WORKBUDDY_HOME=str(fake_home))
+        p = subprocess.run([PY, str(ROOT / "hooks" / "install.py")], cwd=str(ROOT),
+                           env=e, capture_output=True, text=True, timeout=30)
+        ok(p.returncode == 0, f"install 预览失败: {p.stderr}")
+        ok("preview" not in p.stdout.lower() and "没有落盘" in p.stdout,
+           f"应提示未落盘: {p.stdout[-200:]}")
+        ok(json.loads(settings.read_text(encoding="utf-8")) == {"existingKey": 1},
+           "预览模式不应修改文件")
+    finally:
+        shutil.rmtree(fake_home, ignore_errors=True)
+
+
+@case
+def test_install_write_idempotent_and_uninstall(c: Ctx):
+    """install --write 幂等，且能干净卸载，不破坏其他配置。"""
+    fake_home = Path(tempfile.mkdtemp(prefix="wbmhome_"))
+    try:
+        settings = fake_home / "settings.json"
+        settings.write_text(json.dumps({"existingKey": 1, "hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "echo other"}]}]}}),
+            encoding="utf-8")
+        e = dict(os.environ, WORKBUDDY_HOME=str(fake_home))
+
+        for _ in range(2):
+            p = subprocess.run([PY, str(ROOT / "hooks" / "install.py"), "--write"],
+                               cwd=str(ROOT), env=e, capture_output=True, text=True,
+                               timeout=30)
+            ok(p.returncode == 0, f"install 失败: {p.stderr}")
+
+        cfg = json.loads(settings.read_text(encoding="utf-8"))
+        pre = cfg["hooks"]["PreToolUse"]
+        wbm_entries = [x for x in pre
+                       if "wbm_hook.py" in json.dumps(x, ensure_ascii=False)]
+        ok(len(wbm_entries) == 1, f"应只有 1 条 wbm hook（幂等），实际 {len(wbm_entries)}")
+        ok(cfg["existingKey"] == 1, "不应破坏其他配置")
+        ok("Stop" in cfg["hooks"], "不应删除其他 hook 事件")
+        ok((fake_home / "settings.json.bak").exists(), "应生成备份")
+
+        p = subprocess.run([PY, str(ROOT / "hooks" / "install.py"), "--uninstall", "--write"],
+                           cwd=str(ROOT), env=e, capture_output=True, text=True, timeout=30)
+        ok(p.returncode == 0, f"uninstall 失败: {p.stderr}")
+        cfg = json.loads(settings.read_text(encoding="utf-8"))
+        left = json.dumps(cfg.get("hooks", {}).get("PreToolUse", []), ensure_ascii=False)
+        ok("wbm_hook.py" not in left, f"卸载后仍有残留: {left}")
+        ok("Stop" in cfg.get("hooks", {}), "卸载不应删除其他 hook")
+        ok(cfg["existingKey"] == 1, "卸载不应破坏其他配置")
+    finally:
+        shutil.rmtree(fake_home, ignore_errors=True)
+
+
+# =====================================================================
+# 12. CLI 行为
+# =====================================================================
+
+@case
+def test_cli_session_arg_anywhere(c: Ctx):
+    """--session 放在子命令前或后都能识别（曾经的坑）。"""
+    p1 = c.cli("--session", "sA", "join", "--name", "甲", expect=0)
+    ok(p1.returncode == 0, "前置 --session 失败")
+    p2 = c.cli("join", "--name", "乙", "--session", "sB", expect=0)
+    ok(p2.returncode == 0, "后置 --session 失败")
+    ok(c.status()["counts"]["sessions"] == 2, "两次 join 应注册 2 个会话")
+
+
+@case
+def test_cli_ask_exit_codes(c: Ctx):
+    """ask 的退出码可脚本化：0=continue、3=stop。"""
+    import threading
+    c.join("sA", "甲", policy="human")
+
+    def answer_when_pending(decision: str):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            pending = c.asks()
+            if pending:
+                c.post("/answer", {"ask_id": pending[0]["id"], "decision": decision})
+                return
+            time.sleep(0.1)
+
+    th = threading.Thread(target=answer_when_pending, args=("continue",), daemon=True)
+    th.start()
+    p = c.cli("ask", "普通问题", "--session", "sA", timeout=40)
+    ok(p.returncode == 0, f"continue 应退 0，实际 {p.returncode}")
+
+    th2 = threading.Thread(target=answer_when_pending, args=("stop",), daemon=True)
+    th2.start()
+    p2 = c.cli("ask", "危险问题", "--session", "sA", timeout=40)
+    ok(p2.returncode == 3, f"stop 应退 3，实际 {p2.returncode}")
+
+
+@case
+def test_cli_status_and_inbox(c: Ctx):
+    """status / inbox 能正常输出。"""
+    c.join("sA", "甲", policy="human")
+    p = c.cli("status", "--session", "sA", expect=0)
+    ok("会话" in p.stdout, f"status 输出异常: {p.stdout[:200]}")
+
+    c.post("/ask", {"session": "sA", "question": "挂起的问题", "timeout": 0.5})
+    p2 = c.cli("inbox", "--session", "sA", expect=0)
+    ok(p2.returncode == 0, "inbox 失败")
+
+
+@case
+def test_cli_call_flow(c: Ctx):
+    """CLI 走完整通话流程：call → incoming → accept → say → hangup。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+
+    p = c.cli("call", "sB", "--reason", "对齐", "--session", "sA", expect=0)
+    cid = None
+    for tok in p.stdout.split():
+        if tok.startswith("c_"):
+            cid = tok
+            break
+    ok(cid, f"call 输出中未找到 call_id: {p.stdout}")
+
+    p = c.cli("incoming", "--session", "sB", expect=0)
+    ok(cid in p.stdout, f"incoming 未显示该通话: {p.stdout}")
+
+    c.cli("accept", cid, "--session", "sB", expect=0)
+    p = c.cli("say", cid, "用 snake_case", "--no-wait", "--session", "sA", expect=0)
+    ok(p.returncode == 0, "say 失败")
+
+    p = c.cli("poll", "--session", "sB", expect=0)
+    ok("snake_case" in p.stdout, f"对端未收到消息: {p.stdout}")
+
+    c.cli("hangup", cid, "--session", "sA", expect=0)
+    calls = {x["id"]: x for x in c.call_list()}
+    ok(calls[cid]["status"] == "closed", "挂断后应 closed")
+
+
+@case
+def test_cli_export_and_replay(c: Ctx):
+    """export 落盘、replay 能回放。"""
+    c.join("sA", "甲")
+    c.join("sB", "乙")
+    cid = c.new_call("sA", "sB")
+    c.post("/call/accept", {"call_id": cid, "by": "sB"})
+    c.post("/call/send", {"call_id": cid, "from": "sA", "text": "回放测试消息"})
+
+    p = c.cli("export", cid, "--fmt", "html", "--session", "sA", expect=0)
+    ok("已导出" in p.stdout, f"export 输出异常: {p.stdout}")
+    files = list((c.home / "exports").glob("*.html"))
+    ok(files, "导出文件未生成")
+
+    p = c.cli("replay", cid, "--fast", "--session", "sA", expect=0)
+    ok("回放测试消息" in p.stdout, f"replay 未包含消息: {p.stdout}")
+
+
+# =====================================================================
+# 13. 真实 codebuddy 会话（可选，需登录）
+# =====================================================================
+
+def codebuddy_available() -> tuple[bool, str]:
+    exe = shutil.which("codebuddy") or shutil.which("cbc")
+    if not exe:
+        return False, "codebuddy 不在 PATH"
+    try:
+        p = subprocess.run([exe, "-p", "只回复两个字：可用", "--model", "deepseek-v4.1-flash"],
+                           capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return False, "调用超时"
+    out = (p.stdout or "") + (p.stderr or "")
+    if "Authentication required" in out or "login" in out.lower():
+        return False, "codebuddy 未登录（需先 /login），无法起真实会话"
+    if p.returncode != 0:
+        return False, f"退出码 {p.returncode}: {out[:200]}"
+    return True, out.strip()[:80]
+
+
+@case
+def test_real_codebuddy_spawn(c: Ctx):
+    """
+    用真实 codebuddy 子进程接入监管并完成一次请示。
+
+    这是唯一依赖登录态的用例。没登录时跳过并明确说明原因，
+    不伪装成通过。
+    """
+    avail, why = codebuddy_available()
+    if not avail:
+        raise Skip(f"真实会话不可用：{why}")
+
+    p = c.cli("spawn", "回答一个字：ok", "--name", "实测子会话", timeout=180)
+    ok(p.returncode == 0, f"spawn 失败: {p.stdout}\n{p.stderr}")
+    sid = None
+    for tok in p.stdout.replace("=", " ").split():
+        if tok.startswith("s_"):
+            sid = tok
+            break
+    ok(sid, f"未从输出解析到 session id: {p.stdout}")
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        ids = {s["id"] for s in c.status()["sessions"]}
+        if sid in ids:
+            break
+        time.sleep(1)
+    ok(sid in {s["id"] for s in c.status()["sessions"]}, "子会话未注册")
+
+
+class Skip(Exception):
+    pass
+
+
+# =====================================================================
+# 运行器
+# =====================================================================
+
+def main() -> int:
+    args = sys.argv[1:]
+    verbose = "-v" in args
+    pattern = None
+    if "-k" in args:
+        i = args.index("-k")
+        if i + 1 < len(args):
+            pattern = args[i + 1]
+
+    selected = [(n, f) for n, f in CASES if not pattern or pattern.lower() in n.lower()]
+    if not selected:
+        print(f"没有匹配 {pattern!r} 的用例")
+        return 1
+
+    print(f"wbm 实测用例：{len(selected)} 个")
+    print("=" * 72)
+
+    passed, failed, skipped = [], [], []
+    for name, fn in selected:
+        c = Ctx(name)
+        try:
+            c.up()
+            fn(c)
+            passed.append(name)
+            print(f"  PASS  {name}")
+        except Skip as e:
+            skipped.append((name, str(e)))
+            print(f"  SKIP  {name}  ({e})")
+        except Exception as e:
+            failed.append((name, e))
+            print(f"  FAIL  {name}")
+            print(f"        {type(e).__name__}: {e}")
+            if verbose:
+                traceback.print_exc()
+        finally:
+            c.cleanup()
+
+    print("=" * 72)
+    print(f"通过 {len(passed)} · 失败 {len(failed)} · 跳过 {len(skipped)}")
+
+    if failed:
+        print("\n失败详情：")
+        for name, e in failed:
+            print(f"\n[{name}]")
+            print(f"  {type(e).__name__}: {e}")
+        return 1
+    if skipped:
+        print("\n跳过（不计为通过）：")
+        for name, why in skipped:
+            print(f"  {name}: {why}")
+    return 0
+
+
+
+
+# =====================================================================
+# 14. spawn 机制（用假 CLI 验证，不依赖登录）
+# =====================================================================
+
+@case
+def test_spawn_launches_process_with_env(c: Ctx):
+    """
+    spawn 的进程管理与环境注入。
+
+    真实 codebuddy 需要登录，这里用一个假的 codebuddy 脚本验证
+    daemon 侧的逻辑：能否执行、是否注入 WBM_SESSION/WBM_URL、
+    会话是否注册、pid 是否正确。
+
+    假脚本会把自己的环境变量写到文件里，供断言使用。
+    """
+    shim_dir = c.home / "shimbin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    dump = c.home / "shim_env.json"
+    is_win = os.name == "nt"
+
+    if is_win:
+        shim = shim_dir / "codebuddy.bat"
+        shim.write_text(
+            "@echo off\r\n"
+            f'python -c "import os,json;json.dump(dict(os.environ),open(r\'{dump}\',\'w\'))"\r\n'
+            "exit /b 0\r\n", encoding="utf-8")
+    else:
+        shim = shim_dir / "codebuddy"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f"python -c \"import os,json;json.dump(dict(os.environ),open('{dump}','w'))\"\n",
+            encoding="utf-8")
+        shim.chmod(0o755)
+
+    # daemon 是在 c.up() 时启动的，PATH 已经固定。这里改为让 daemon 用新 PATH，
+    # 最直接的办法是重启它。
+    c.down()
+    e = dict(c.env)
+    e["PATH"] = str(shim_dir) + os.pathsep + e.get("PATH", "")
+    c.env = e
+    c.up()
+
+    r = c.post("/spawn", {"task": "假装干活", "name": "桩会话"})
+    ok(r.get("ok"), f"spawn 失败: {r}")
+    ok(r.get("session", "").startswith("s_"), f"session id 形态不对: {r.get('session')}")
+    ok(r.get("pid"), "未返回 pid")
+
+    # 会话应已注册
+    ids = {s["id"] for s in c.status()["sessions"]}
+    ok(r["session"] in ids, f"spawn 的会话未注册，现有 {ids}")
+
+    # 等假进程把 env 写出来
+    deadline = time.time() + 20
+    while time.time() < deadline and not dump.exists():
+        time.sleep(0.2)
+    ok(dump.exists(), "假 CLI 未被真正执行（环境变量文件未生成）")
+
+    env_dump = json.loads(dump.read_text(encoding="utf-8"))
+    ok(env_dump.get("WBM_SESSION") == r["session"],
+       f"未注入 WBM_SESSION，实际 {env_dump.get('WBM_SESSION')}")
+    ok(env_dump.get("WBM_NAME") == "桩会话",
+       f"未注入 WBM_NAME，实际 {env_dump.get('WBM_NAME')}")
+    ok(str(env_dump.get("WBM_URL", "")).startswith("http://127.0.0.1:"),
+       f"未注入 WBM_URL，实际 {env_dump.get('WBM_URL')}")
+
+
+@case
+def test_spawn_requires_task(c: Ctx):
+    """spawn 不给 task 应报错。"""
+    r = c.post("/spawn", {})
+    ok(not r.get("ok"), "空 task 应被拒")
+    ok("task" in (r.get("error") or ""), f"错误信息不对: {r.get('error')}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

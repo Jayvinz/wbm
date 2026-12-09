@@ -145,6 +145,8 @@ def apply(store, body: dict) -> dict:
             return {"ok": False, "error": "不能与自己通话"}
         if src.get("state") == "left":
             return {"ok": False, "error": "申请方已离开监管，无法发起通话"}
+        if dst.get("state") == "left":
+            return {"ok": False, "error": "目标会话已离开监管，无法呼叫"}
 
         for c in store.calls.values():
             if c["status"] in TERMINAL:
