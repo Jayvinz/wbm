@@ -120,6 +120,27 @@ agent 一起瘫掉，那是把可用性绑在一个非关键路径上。
 结果客户端先断，`r is None`，超时分支永远走不到——**静默放行且不留痕**。
 现在服务端 `ask_timeout = 客户端超时 - 3s`，保证 daemon 先返回明确结果。
 
+### 子进程环境：白名单，不是黑名单
+
+`spawn` 拉起子会话时**不能**用 `dict(os.environ)`。daemon 通常由某个 agent 会话的
+shell 启动，那个 shell 被宿主注入了上百个变量，其中至少两个会让子 CLI 假故障：
+
+| 变量 | 症状 |
+|---|---|
+| `CODEBUDDY_API_KEY_DISABLED=1` | 子会话报 `Authentication required`——假的，账号明明已登录 |
+| `NODE_OPTIONS`（指向沙箱 shim） | 子会话加载不到依赖，报模型/endpoint 配置错误 |
+
+关键教训是**黑名单永远漏**：这类变量会随宿主版本增加，一个个剔除必然漏掉新的，
+而且症状都是"CLI 起不来"，跟变量名毫无关联。所以只保留进程跑起来必需的系统变量
+（`PATH`/`USERPROFILE`/`APPDATA`/`TEMP` 等），其余一律不带。
+
+需要额外透传时用 `WBM_CHILD_ENV_PASSTHROUGH=HTTP_PROXY,HTTPS_PROXY` 显式声明，
+包括代理在内都不隐式继承。
+
+白名单的隐含风险也踩过一次：漏了 `WBM_HOME`，子会话于是去读 `~/.wbm/port`，
+和真实 daemon 的目录对不上，`wbm ask` 直接报"daemon 未运行"。所以 `child_env()`
+里 `WBM_HOME` 是单独显式补的，不依赖列表维护。
+
 ## 会话内如何被约束（提示词版）
 
 不装 hook 时，至少把这段写进会话提示词（或 `CODEBUDDY.md`）：
@@ -155,6 +176,7 @@ agent 一起瘫掉，那是把可用性绑在一个非关键路径上。
 | `answer ID continue` | 裁决 |
 | `report "进度"` | 上报 |
 | `inbox` | Manager 看待裁决队列 |
+| `asks --status pending\|answered\|all` | 查请示记录（含已裁决，用于对账/审计） |
 | `status [--json]` | 全局状态 |
 | `spawn "任务" --name X` | Manager 启动新 headless 会话 |
 | `card` / `a2a-ask` / `a2a-answer` / `a2a-get` / `a2a-cancel` / `a2a-list` | A2A 协议接口 |
@@ -166,16 +188,18 @@ agent 一起瘫掉，那是把可用性绑在一个非关键路径上。
 
 ## 测试
 
-61 个自动化用例，全部断言可观察行为，不 mock：
+66 个自动化用例，全部断言可观察行为，不 mock：
 
 ```bash
-python tests/test_all.py            # 全跑（约 3-5 分钟）
+python tests/test_all.py            # 全跑（约 4-6 分钟）
 python tests/test_all.py -k call    # 只跑名字含 call 的
 python tests/test_all.py -v         # 失败时打完整栈
 ```
 
 每个用例用独立的 `WBM_HOME` 和随机端口，起真 daemon、跑真 CLI、发真 HTTP。
-最后一个用例需要 `codebuddy` 已登录，未登录时明确跳过而不是伪装通过。
+最后两条依赖真实 `codebuddy`：一条验证 spawn 出的真实会话能登记，一条跑完整闭环
+（spawn → 子会话自己 `wbm ask` → Manager 裁决 → 子会话拿到结论）。
+未登录时明确跳过并给出原因，不伪装通过。
 
 测试暴露并修掉的真缺陷：
 
@@ -184,14 +208,23 @@ python tests/test_all.py -v         # 失败时打完整栈
 | `leave` 不生效 | 离开后仍能 `ask`，统计也仍算在线 | `ask`/`direct`/`call` 校验 `left`；`counts` 区分在线与已离开 |
 | A2A 默认路径不可达 | `message/send` 永远返回 `COMPLETED` | 新登记会话策略由 `auto` 改 `human`，`INPUT_REQUIRED` 才可达 |
 | 计数口径错 | `status` 把已离开会话算进总数 | `counts.sessions` 只算非 `left/exited` |
+| spawn 继承污染环境 | 子会话报假 `Authentication required` | 子进程环境改白名单重建，不再 `dict(os.environ)` |
+| 白名单漏 `WBM_HOME` | 子会话找不到 daemon，`ask` 报"daemon 未运行" | `child_env()` 显式带上 `WBM_HOME`；`WBM_URL` 也改为真被读取 |
+| spawn 的 `WBM_URL` 是死代码 | 注入了但没有任何代码读它 | `wbm.py`/`hook` 的端口解析优先取 `WBM_URL` |
+| spawn 默认权限导致空转 | headless 下子会话所有工具调用被拒，`ask` 永不发生 | 默认 `--permission-mode bypassPermissions`（真正的门在 hook） |
+| spawn 用 `DETACHED_PROCESS` | 批处理包装器起不来，spawn 假成功 | 改 `CREATE_NO_WINDOW`；`.cmd/.bat` 显式经 `COMSPEC /c` |
+| spawn 失败无痕迹 | 进程秒退，会话永远停在 `spawned` | 加早退探测，失败即报错并记 `exit_reason` |
+| 裁决后查不到请示 | `/asks` 只返回 pending，无法对账 | 支持 `status=pending/answered/all` 与 `ask_id` 过滤；新增 `wbm asks` |
 
 也有几处是**测试自己写错了**（参数名记错、断言口径过窄），一并修正——
 这类也要记，否则下次还会踩：
 
 - `poll` 的参数是 `wait` 不是 `timeout`
 - `report` 的参数是 `message` 不是 `text`
+- `/answer` 的参数是 `ask_id` 不是 `ask`
 - 通话审批参数是 `manage`（对应 CLI 的 `--via-manager`），响铃超时是 `ttl`
 - Windows 上 `Path("/tmp/x")` 会解析成 `\tmp\x`，与 git-bash 的 `/tmp` 不是同一目录
+- `-p` 模式的 prompt 含换行时，正文会被吃掉——多行任务描述写不得
 
 ## 已验证
 
@@ -211,7 +244,11 @@ python tests/test_all.py -v         # 失败时打完整栈
 - hook：`auto` 策略下 critical 仍被拦，规则不得自动放行
 - hook：daemon 不可达时 fail-open 放行 / `--strict` 时 fail-closed 拦截
 - hook：裁决超时留痕且 daemon 无残留 pending
-- spawn：进程拉起、`WBM_SESSION`/`WBM_URL` 注入、会话注册（用桩 CLI 验证）
+- spawn：进程拉起、`WBM_SESSION`/`WBM_URL`/`WBM_HOME` 注入、会话注册（用桩 CLI 验证）
+- spawn：污染变量不继承（白名单生效，`CODEBUDDY_API_KEY_DISABLED` 不泄漏）
+- spawn：静默秒退被识别为失败并记录 `exit_reason`，而不是假装成功
+- **真实 codebuddy 闭环**：spawn → 子会话自行 `wbm ask` → Manager 裁决 → 子会话拿到 `continue`
+- asks：默认只看 pending，`--status answered/all` 能查到已裁决记录与理由
 - install：预览不落盘、`--write` 幂等、`--uninstall` 干净且不破坏其他配置
 
 ## 与 Agent Teams 的区别
@@ -292,6 +329,26 @@ curl -s -X POST http://127.0.0.1:PORT/a2a \
 A2A Task **不另建状态机**，而是对内部 `asks` 的投影。原因是双份真相必然不一致。
 代价是 A2A 的 `submitted` 态在这里没有实际停留时间（新请示直接进裁决或
 `INPUT_REQUIRED`），属于有意简化，不是遗漏。
+
+## spawn 的一条环境限制（实测）
+
+`spawn` 由 daemon 派生子进程。daemon 自己如果是**被沙箱限制的后台常驻进程**，
+它可能被禁止再派生子进程——此时连 `cmd /c echo` 都会返回 `code=5`
+（`ERROR_ACCESS_DENIED`）、零输出、几十毫秒退出。实测结论：
+
+| daemon 启动方式 | spawn 能否工作 |
+|---|---|
+| 前台终端里直接跑 `python daemon.py` | ✅ 正常 |
+| 普通机器 / 容器里 `wbm up` | ✅ 正常 |
+| 受沙箱限制的环境里 `wbm up`（无 console 的后台进程） | ❌ `code=5` |
+
+这不是 wbm 的缺陷，是运行环境不允许"后台进程再派生进程"。遇到时错误信息会直接
+说明原因和三种解法，不再表现为"spawn 成功但会话不动"。
+
+顺带两个 Windows 上的坑，都已修掉：
+
+- `DETACHED_PROCESS` 会让 npm 的 `.cmd` 包装器起不来（批处理要 console），改 `CREATE_NO_WINDOW`
+- `.cmd`/`.bat` 显式经 `COMSPEC /c` 调用，不依赖 `CreateProcess` 的隐式解析
 
 ## 已通过 A2A 验证
 

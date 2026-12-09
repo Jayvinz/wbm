@@ -61,6 +61,13 @@ SENSITIVE_PATHS = [
 
 
 def _port() -> int | None:
+    # WBM_URL 优先，理由同 wbm.py：daemon spawn 时显式注入，不依赖文件可读。
+    url = os.environ.get("WBM_URL", "")
+    if url:
+        try:
+            return int(url.rstrip("/").rsplit(":", 1)[1])
+        except (IndexError, ValueError):
+            pass
     try:
         return int((HOME / "port").read_text(encoding="utf-8").strip())
     except Exception:

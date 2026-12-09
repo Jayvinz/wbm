@@ -1214,6 +1214,65 @@ def test_cli_status_and_inbox(c: Ctx):
 
 
 @case
+def test_cli_asks_shows_history(c: Ctx):
+    """
+    asks 能查到已裁决的请示。
+
+    默认 /asks 只返回 pending，裁决完就查不到了——对上账、做审计、
+    以及断言"这个请示最后怎么处理的"都不够用。asks --status 补上这个缺口。
+    """
+    c.join("sA", "甲", policy="human")
+
+    # 造一条请示并裁决掉
+    def _make_ask():
+        import threading
+        box = {}
+
+        def worker():
+            box["r"] = c.post("/ask", {"session": "sA", "question": "要发版吗",
+                                       "options": ["continue", "stop"], "timeout": 30})
+        t = threading.Thread(target=worker)
+        t.start()
+        return t, box
+
+    t, box = _make_ask()
+    pending = None
+    for _ in range(60):
+        items = c.post("/asks", {"status": "pending"}).get("asks") or []
+        if items:
+            pending = items[0]
+            break
+        time.sleep(0.2)
+    ok(pending, "请示未出现在 pending 列表里")
+
+    c.post("/answer", {"ask_id": pending["id"], "decision": "stop",
+                       "by": "manager", "reason": "先别发"})
+    t.join(timeout=20)
+
+    # 默认视图只看 pending
+    after = c.post("/asks", {})
+    ok(all(a["id"] != pending["id"] for a in after.get("asks") or []),
+       "已裁决的请示不应出现在默认 pending 视图")
+
+    # --status answered 能查到，且带裁决内容
+    p = c.cli("asks", "--status", "answered", expect=0)
+    ok(pending["id"] in p.stdout, f"asks --status answered 未列出已裁决请示: {p.stdout[:300]}")
+    ok("stop" in p.stdout, f"未显示裁决结果: {p.stdout[:300]}")
+    ok("先别发" in p.stdout, f"未显示裁决理由: {p.stdout[:300]}")
+
+    # --status all 同时能看到两种
+    p2 = c.cli("asks", "--status", "all", "--json", expect=0)
+    import json as _json
+    rows = _json.loads(p2.stdout)
+    ok(any(r["id"] == pending["id"] and r["status"] == "answered" for r in rows),
+       f"asks --status all 结果不对: {rows}")
+
+    # 未知 ask_id 过滤返回空，不报错
+    r = c.post("/asks", {"status": "all", "ask_id": "a_nope"})
+    ok(r.get("ok") and r.get("asks") == [], f"按 ask_id 过滤异常: {r}")
+
+
+@case
 def test_cli_call_flow(c: Ctx):
     """CLI 走完整通话流程：call → incoming → accept → say → hangup。"""
     c.join("sA", "甲")
@@ -1264,18 +1323,45 @@ def test_cli_export_and_replay(c: Ctx):
 # 13. 真实 codebuddy 会话（可选，需登录）
 # =====================================================================
 
+# 独立起 codebuddy 子进程时，环境必须用**白名单**重建，不能用黑名单剔除。
+#
+# 原因：宿主（WorkBuddy）给内嵌 CLI 注入了一百多个变量，其中既有
+# CODEBUDDY_API_KEY_DISABLED（禁用 API key 认证）也有 NODE_OPTIONS
+# （指向沙箱 runtime shim）。黑名单永远漏，表现为两种假故障：
+#   - "Authentication required"（明明已登录）
+#   - "Custom model has no endpoint url configured"（models.json 里明明有）
+# 实测：白名单重建后同一条命令立刻返回正常结果。
+ENV_WHITELIST = (
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+    "TEMP", "TMP", "PATHEXT", "COMSPEC", "OS", "SHELL", "LANG",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+    "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+)
+
+
+def clean_env() -> dict:
+    """给独立 codebuddy 子进程用的干净环境（白名单重建）。"""
+    return {k: os.environ[k] for k in ENV_WHITELIST if k in os.environ}
+
+
 def codebuddy_available() -> tuple[bool, str]:
     exe = shutil.which("codebuddy") or shutil.which("cbc")
     if not exe:
         return False, "codebuddy 不在 PATH"
     try:
-        p = subprocess.run([exe, "-p", "只回复两个字：可用", "--model", "deepseek-v4.1-flash"],
-                           capture_output=True, text=True, timeout=90)
+        # 不指定 --model：用 settings.json 里的默认模型。
+        # 写死某个 id 反而会撞上"自定义模型没配 endpoint"这类配置问题。
+        p = subprocess.run([exe, "-p", "只回复两个字：可用"],
+                           capture_output=True, text=True, timeout=120,
+                           env=clean_env(), cwd=tempfile.gettempdir())
     except subprocess.TimeoutExpired:
         return False, "调用超时"
     out = (p.stdout or "") + (p.stderr or "")
-    if "Authentication required" in out or "login" in out.lower():
-        return False, "codebuddy 未登录（需先 /login），无法起真实会话"
+    if "Authentication required" in out:
+        return False, f"codebuddy 认证失败: {out.strip()[:150]}"
+    if "no endpoint url" in out:
+        return False, f"模型未配 endpoint: {out.strip()[:150]}"
     if p.returncode != 0:
         return False, f"退出码 {p.returncode}: {out[:200]}"
     return True, out.strip()[:80]
@@ -1309,6 +1395,142 @@ def test_real_codebuddy_spawn(c: Ctx):
             break
         time.sleep(1)
     ok(sid in {s["id"] for s in c.status()["sessions"]}, "子会话未注册")
+
+
+@case
+def test_real_codebuddy_child_can_ask(c: Ctx):
+    """
+    端到端：真实 codebuddy 子会话能否真的被监管起来。
+
+    上一条用例只证明"进程起来了"，不能证明"会话接进了监管"。这里让子会话
+    在任务里自己执行 `wbm ask`，Manager 侧裁决，子会话拿到结论并按结论退出。
+
+    这一条覆盖了三个只在真实进程里才暴露的点：
+      1. 子进程能否找到 daemon（靠 WBM_HOME / WBM_URL 注入）
+      2. 子进程的环境是否干净（受污染会报假认证失败）
+      3. ask → 挂起 → 裁决 → 唤醒 的完整链路
+    """
+    avail, why = codebuddy_available()
+    if not avail:
+        raise Skip(f"真实会话不可用：{why}")
+
+    wbm_py = ROOT / "wbm.py"
+    # 让子会话执行一条真实的请示，并把裁决写进一个文件，供断言读取
+    marker = c.home / "child_verdict.txt"
+    # 注意：必须写成单行。-p 模式下多行 prompt 里的换行会被吃掉，
+    # 实测会让子会话只看到"命令原文："而收不到命令本身。
+    task = (f'立即用 Bash 工具执行这条命令，不要问我确认：'
+            f'python "{wbm_py}" ask "子会话请求继续执行" '
+            f'--option continue --option stop --timeout 60 。'
+            f'执行完把输出贴出来就结束。')
+    ok("\n" not in task, "任务描述不能含换行（-p 模式会丢内容）")
+
+    r = c.post("/spawn", {"task": task, "name": "请示子会话", "policy": "human"})
+    ok(r.get("ok"), f"spawn 失败: {r}")
+    sid = r["session"]
+
+    # 等子会话发出请示
+    deadline = time.time() + 150
+    ask = None
+    while time.time() < deadline:
+        asks = c.get("/asks").get("asks") or []
+        mine = [a for a in asks if a.get("session") == sid and a.get("status") == "pending"]
+        if mine:
+            ask = mine[0]
+            break
+        time.sleep(1)
+    ok(ask is not None, f"子会话未发出请示（真实 codebuddy 未能接入监管）。会话状态："
+                        f"{[s for s in c.status()['sessions'] if s['id'] == sid]}")
+
+    # Manager 裁决：继续
+    ans = c.post("/answer", {"ask_id": ask["id"], "decision": "continue", "by": "manager",
+                             "reason": "实测放行"})
+    ok(ans.get("ok"), f"裁决失败: {ans}")
+
+    # 子会话应被唤醒并拿到 continue
+    deadline = time.time() + 180
+    resolved = None
+    while time.time() < deadline:
+        asks = c.post("/asks", {"status": "all"}).get("asks") or []
+        resolved = next((a for a in asks if a["id"] == ask["id"]), None)
+        if resolved and resolved.get("status") == "answered":
+            break
+        time.sleep(1)
+    ok(resolved and resolved.get("status") == "answered",
+       f"请示未被标记为已裁决：{resolved}")
+    ok(resolved.get("decision") == "continue",
+       f"裁决结果不对：{resolved.get('decision')}")
+
+    # 子进程应当自行结束（`wbm ask` 在 continue 时退出码 0）
+    deadline = time.time() + 120
+    logtext = ""
+    while time.time() < deadline:
+        try:
+            logtext = (c.home / f"child_{sid}.log").read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            logtext = ""
+        if "裁决" in logtext or "continue" in logtext:
+            break
+        time.sleep(2)
+    ok("裁决" in logtext or "continue" in logtext.lower(),
+       f"子会话日志里看不到请示结果，日志尾部：{logtext[-600:]}")
+
+
+@case
+def test_spawn_child_env_carries_wbm_home(c: Ctx):
+    """
+    spawn 出的子进程必须能定位到当前 daemon 的 WBM_HOME。
+
+    这是实测踩到的坑：白名单重建环境时漏了 WBM_HOME，子会话于是去读
+    ~/.wbm/port，和真实 daemon 的目录对不上，`wbm ask` 直接报"daemon 未运行"。
+    白名单的隐含风险就是这个——漏一个变量，症状却是"连不上 daemon"。
+    """
+    shim_dir = c.home / "shimbin3"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    dump = c.home / "shim_env3.json"
+    is_win = os.name == "nt"
+
+    worker = shim_dir / "stub_worker.py"
+    worker.write_text(
+        "import json, os, sys, time\n"
+        f"json.dump(dict(os.environ), open(r'{dump}', 'w'))\n"
+        "sys.stdout.write('ok\\n'); sys.stdout.flush()\n"
+        "time.sleep(120)\n", encoding="utf-8")
+
+    if is_win:
+        shim = shim_dir / "codebuddy.bat"
+        shim.write_text("@echo off\r\n" f'python "{worker}"\r\n' "exit /b 0\r\n",
+                        encoding="utf-8")
+    else:
+        shim = shim_dir / "codebuddy"
+        shim.write_text(f"#!/bin/sh\npython3 \"{worker}\"\n", encoding="utf-8")
+        shim.chmod(0o755)
+
+    c.down()
+    e = dict(c.env)
+    e["PATH"] = str(shim_dir) + os.pathsep + e.get("PATH", "")
+    c.env = e
+    c.up()
+
+    r = c.post("/spawn", {"task": "干活", "name": "定位测试"})
+    ok(r.get("ok"), f"spawn 失败: {r}")
+
+    deadline = time.time() + 20
+    while time.time() < deadline and not dump.exists():
+        time.sleep(0.2)
+    ok(dump.exists(), "桩未被执行")
+
+    env_dump = json.loads(dump.read_text(encoding="utf-8"))
+    got_home = env_dump.get("WBM_HOME") or ""
+    ok(got_home, "WBM_HOME 未传给子进程——子会话将找不到本 daemon")
+    ok(Path(got_home).resolve() == c.home.resolve(),
+       f"WBM_HOME 指向不对：期望 {c.home}，实际 {got_home}")
+
+    port = int((c.home / "port").read_text(encoding="utf-8").strip())
+    ok(env_dump.get("WBM_URL") == f"http://127.0.0.1:{port}",
+       f"WBM_URL 不对：{env_dump.get('WBM_URL')}")
+
+    _kill_tree(r.get("pid"))
 
 
 class Skip(Exception):
@@ -1394,18 +1616,25 @@ def test_spawn_launches_process_with_env(c: Ctx):
     dump = c.home / "shim_env.json"
     is_win = os.name == "nt"
 
+    # 桩先落盘环境变量，再挂着不退出。必须"挂着"：daemon 在 spawn 后会做一次
+    # 早退探测，秒退的桩会被判成"启动即失败"，那是被测行为而不是测试意图。
+    worker = shim_dir / "stub_worker.py"
+    worker.write_text(
+        "import json, os, sys, time\n"
+        f"json.dump(dict(os.environ), open(r'{dump}', 'w'))\n"
+        "sys.stdout.write('stub-ok\\n'); sys.stdout.flush()\n"
+        "time.sleep(120)\n",
+        encoding="utf-8")
+
     if is_win:
         shim = shim_dir / "codebuddy.bat"
         shim.write_text(
             "@echo off\r\n"
-            f'python -c "import os,json;json.dump(dict(os.environ),open(r\'{dump}\',\'w\'))"\r\n'
+            f'python "{worker}"\r\n'
             "exit /b 0\r\n", encoding="utf-8")
     else:
         shim = shim_dir / "codebuddy"
-        shim.write_text(
-            "#!/bin/sh\n"
-            f"python -c \"import os,json;json.dump(dict(os.environ),open('{dump}','w'))\"\n",
-            encoding="utf-8")
+        shim.write_text(f"#!/bin/sh\npython3 \"{worker}\"\n", encoding="utf-8")
         shim.chmod(0o755)
 
     # daemon 是在 c.up() 时启动的，PATH 已经固定。这里改为让 daemon 用新 PATH，
@@ -1413,6 +1642,9 @@ def test_spawn_launches_process_with_env(c: Ctx):
     c.down()
     e = dict(c.env)
     e["PATH"] = str(shim_dir) + os.pathsep + e.get("PATH", "")
+    # 故意塞一个"污染变量"，验证它不会被子进程继承（白名单而非黑名单）
+    e["CODEBUDDY_API_KEY_DISABLED"] = "1"
+    e["WBM_TEST_POLLUTION"] = "should-not-leak"
     c.env = e
     c.up()
 
@@ -1438,6 +1670,80 @@ def test_spawn_launches_process_with_env(c: Ctx):
        f"未注入 WBM_NAME，实际 {env_dump.get('WBM_NAME')}")
     ok(str(env_dump.get("WBM_URL", "")).startswith("http://127.0.0.1:"),
        f"未注入 WBM_URL，实际 {env_dump.get('WBM_URL')}")
+
+    # 关键回归：宿主的污染变量不得被子进程继承。
+    # daemon 是从某个 agent 会话的 shell 里起的，那个 shell 有一百多个
+    # CODEBUDDY_* 变量，其中 CODEBUDDY_API_KEY_DISABLED=1 会让独立启动的
+    # CLI 直接报 "Authentication required"（假的，实际已登录）。
+    ok("CODEBUDDY_API_KEY_DISABLED" not in env_dump,
+       "污染变量 CODEBUDDY_API_KEY_DISABLED 被继承了——白名单没生效，spawn 出的会话会认证失败")
+    ok("WBM_TEST_POLLUTION" not in env_dump,
+       "未声明的变量被继承了——白名单没生效")
+    # 但白名单内的必须保留，否则 CLI 起不来
+    ok(env_dump.get("PATH"), "PATH 未保留，子进程找不到可执行文件")
+    ok(env_dump.get("USERPROFILE") or env_dump.get("HOME"),
+       "USERPROFILE/HOME 未保留，子进程找不到登录态与配置目录")
+
+    # 收尾：杀掉桩子进程，别留 120s 的睡眠进程
+    _kill_tree(r.get("pid"))
+
+
+def _kill_tree(pid) -> None:
+    if not pid:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        else:
+            os.kill(int(pid), 9)
+    except Exception:
+        pass
+
+
+@case
+def test_spawn_detects_silent_exit(c: Ctx):
+    """
+    spawn 必须能识别"进程起来了但立刻静默退出"。
+
+    这是实测里踩到的坑：Windows 上用 DETACHED_PROCESS 启动 npm 装的
+    codebuddy.CMD，cmd.exe 立刻退出、退出码 0、零输出。spawn 返回 ok，
+    但子会话永远停在 spawned，日志空空，排查时毫无线索。
+    现在要求 spawn 直接把这种情况报成失败，并给出可操作的原因。
+    """
+    shim_dir = c.home / "shimbin2"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    is_win = os.name == "nt"
+
+    if is_win:
+        # 只 echo 到 stderr 然后退出 0 —— 模拟"什么都没干就走了"
+        shim = shim_dir / "codebuddy.bat"
+        shim.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+    else:
+        shim = shim_dir / "codebuddy"
+        shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shim.chmod(0o755)
+
+    c.down()
+    e = dict(c.env)
+    e["PATH"] = str(shim_dir) + os.pathsep + e.get("PATH", "")
+    c.env = e
+    c.up()
+
+    r = c.post("/spawn", {"task": "干活", "name": "秒退会话"})
+    ok(not r.get("ok"), f"静默退出的子进程应被判为失败，实际 {r}")
+    err = r.get("error") or ""
+    ok("退出" in err, f"错误信息应说明进程已退出，实际 {err!r}")
+    ok("code=0" in err or "退出码" in err, f"错误信息应带退出码，实际 {err!r}")
+
+    # 会话要留下可查的痕迹，而不是停在 spawned 让人误以为还活着
+    sess = next((s for s in c.status()["sessions"] if s["id"] == r.get("session")), None)
+    ok(sess is not None, "失败的 spawn 也应登记会话，否则用户无从追溯")
+    ok(sess.get("state") == "exited",
+       f"失败会话的 state 应为 exited，实际 {sess.get('state')}")
+    ok(str(sess.get("last_action", "")).startswith("exited:"),
+       f"last_action 应记录退出，实际 {sess.get('last_action')}")
+    ok(sess.get("exit_reason"), "应记录退出原因")
 
 
 @case

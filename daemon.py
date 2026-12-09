@@ -44,6 +44,45 @@ PID_FILE = HOME / "daemon.pid"
 DEFAULT_ASK_TIMEOUT = 300.0
 DEFAULT_POLL_TIMEOUT = 25.0
 
+# 给 spawn 出的子进程用的环境变量白名单。
+#
+# 为什么是白名单而不是黑名单：daemon 通常由某个 agent 会话里启动，那个 shell
+# 被宿主注入了上百个 CODEBUDDY_* / NODE_OPTIONS 变量。其中
+# CODEBUDDY_API_KEY_DISABLED=1 会让独立启动的 codebuddy CLI 直接报
+# "Authentication required"（假的，实际已登录），NODE_OPTIONS 指向宿主沙箱
+# shim 会让它加载不到依赖。这类变量还会随宿主版本增加，黑名单永远漏，
+# 所以只保留进程跑起来必需的系统变量，其余一律不带。
+CHILD_ENV_WHITELIST = (
+    # 可执行文件查找与动态库加载
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+    # 用户身份与用户级配置目录（codebuddy 的登录态、settings.json 在这里）
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    # 临时目录与 locale
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "SHELL", "OS",
+    # 机器信息（部分 CLI 会读）
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER",
+)
+
+
+def child_env() -> dict:
+    """重建一份干净的子进程环境。
+
+    额外透传通过 `WBM_CHILD_ENV_PASSTHROUGH` 显式声明（逗号分隔的变量名）。
+    只有写在这里的变量才会被带过去，包括代理设置——需要代理时由调用方自己
+    显式声明，不做隐式继承。
+    """
+    env = {k: os.environ[k] for k in CHILD_ENV_WHITELIST if k in os.environ}
+    # WBM_HOME 是 wbm 自己的定位依据，必须带过去，否则 spawn 出的子会话
+    # 会去找 ~/.wbm 而不是当前 daemon 的目录，`wbm ask` 直接连不上。
+    if os.environ.get("WBM_HOME"):
+        env["WBM_HOME"] = os.environ["WBM_HOME"]
+    extra = os.environ.get("WBM_CHILD_ENV_PASSTHROUGH", "")
+    for key in (x.strip() for x in extra.split(",")):
+        if key and key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
 
 def now() -> float:
     return time.time()
@@ -364,10 +403,22 @@ def op_report(body: dict) -> dict:
 
 
 def op_asks(body: dict) -> dict:
+    """列出请示。
+
+    默认只返回 pending——这是 Manager 的"待办清单"。但裁决完就查不到了，
+    对账/审计/测试都无法确认某个请示最后怎么处理的，所以支持 body["status"]
+    显式指定：pending / answered / all。
+    """
     with STORE.lock:
-        items = [a for a in STORE.asks.values() if a["status"] == "pending"]
+        want = (body.get("status") or "pending").strip()
+        if want == "all":
+            items = list(STORE.asks.values())
+        else:
+            items = [a for a in STORE.asks.values() if a["status"] == want]
         if body.get("session"):
             items = [a for a in items if a["session"] == body["session"]]
+        if body.get("ask_id"):
+            items = [a for a in items if a["id"] == body["ask_id"]]
         items.sort(key=lambda a: a["created_at"])
         return {"ok": True, "asks": items}
 
@@ -411,7 +462,7 @@ def op_spawn(body: dict) -> dict:
     name = (body.get("name") or sid).strip()
     cwd = body.get("cwd") or os.getcwd()
     logfile = HOME / f"child_{sid}.log"
-    env = dict(os.environ)
+    env = child_env()
     env["WBM_SESSION"] = sid
     env["WBM_NAME"] = name
     port = _read_port()
@@ -420,18 +471,48 @@ def op_spawn(body: dict) -> dict:
     cmd = [exe, "-p", task, "--session-id", sid]
     if body.get("model"):
         cmd += ["--model", body["model"]]
-    if body.get("permission_mode"):
-        cmd += ["--permission-mode", body["permission_mode"]]
+    # 权限模式必须显式给，默认值在 headless 下会让子会话什么都干不了。
+    #
+    # headless（-p）没有终端，任何需要审批的工具调用（Bash/Write…）都会被
+    # 直接拒掉，报 "requires approval but permission prompts are not available
+    # in non-interactive mode"。而 wbm 的整个设计前提就是"子会话动手前先 ask"，
+    # 它连动手都动不了，ask 自然不会发生——表面上会话活着，实际空转。
+    #
+    # 这里默认 bypassPermissions 是安全的：子会话的每一次工具调用都已经由
+    # PreToolUse hook 送到 daemon 裁决，这一层比 CLI 自带的交互式审批更严格，
+    # 而且可以被 auto/human 策略和 critical 硬护栏拦住。调用方仍可显式覆盖。
+    mode = body.get("permission_mode") or "bypassPermissions"
+    cmd += ["--permission-mode", mode]
+    # Windows 上如果 CLI 是 .cmd/.bat（npm 全局安装的典型形态），显式交给
+    # cmd.exe 执行，不要让 CreateProcess 自己猜。
+    if os.name == "nt" and Path(exe).suffix.lower() in (".cmd", ".bat"):
+        comspec = env.get("COMSPEC") or os.environ.get("COMSPEC") or r"C:\Windows\System32\cmd.exe"
+        cmd = [comspec, "/c", *cmd]
     try:
         HOME.mkdir(parents=True, exist_ok=True)
         fh = logfile.open("w", encoding="utf-8")
         flags = 0
         if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x00000008
+            # 只用 CREATE_NO_WINDOW，不能用 DETACHED_PROCESS。
+            #
+            # npm 在 Windows 上把 codebuddy 装成 codebuddy.CMD（批处理包装器），
+            # which() 返回的就是它。批处理必须挂在 console 上才能跑，
+            # DETACHED_PROCESS(0x8) 把它和 console 断开后 cmd.exe 会立刻退出、
+            # 退出码 0、零输出——表面 spawn 成功，实际子进程什么都没干。
+            # CREATE_NEW_PROCESS_GROUP 让子进程不接收 daemon 的 Ctrl+C。
+            flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                     | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+        # stdin 必须显式给 DEVNULL：不给的话子进程继承 daemon 的 stdin，
+        # 而 daemon 常驻后这个句柄可能已经失效，CLI 读 stdin 时会行为异常。
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
-                                creationflags=flags)
+                                stdin=subprocess.DEVNULL, creationflags=flags)
     except Exception as exc:
         return {"ok": False, "error": f"spawn failed: {exc}"}
+    # 文件句柄交给子进程后由 OS 持有，父进程立刻关掉自己这份引用。
+    try:
+        fh.close()
+    except Exception:
+        pass
     with STORE.lock:
         STORE.sessions[sid] = {
             "id": sid, "name": name, "kind": "worker", "state": "working",
@@ -442,7 +523,67 @@ def op_spawn(body: dict) -> dict:
         }
         STORE.persist()
     log_event("spawn", {"session": sid, "name": name, "pid": proc.pid, "task": task[:200]})
-    return {"ok": True, "session": sid, "name": name, "pid": proc.pid, "log": str(logfile)}
+
+    # 立刻做一次早退探测。进程"起来了但马上死了"是最难排查的失败形态：
+    # spawn 报成功，子会话却永远停在 spawned。这里把可观测性补上。
+    early = _spawn_early_exit(proc, logfile)
+    if early:
+        # 留一份现场：code=5(ACCESS_DENIED) 且零输出这种事，不看 argv 判不出来
+        # 是哪个环节被拒。
+        diag = {"argv": cmd, "cwd": cwd,
+                "argv0_exists": os.path.exists(cmd[0]),
+                "cwd_exists": os.path.isdir(cwd)}
+        with STORE.lock:
+            sess = STORE.sessions.get(sid)
+            if sess is not None:
+                sess["state"] = "exited"
+                sess["last_action"] = f"exited:{early['code']}"
+                sess["exit_reason"] = early["reason"]
+                STORE.persist()
+        log_event("spawn_failed", {"session": sid, "code": early["code"],
+                                   "reason": early["reason"][:300], **diag})
+        return {"ok": False, "session": sid, "pid": proc.pid, "log": str(logfile),
+                "error": f"子进程启动后立即退出（code={early['code']}）：{early['reason']}",
+                "diag": diag}
+
+    return {"ok": True, "session": sid, "name": name, "pid": proc.pid, "log": str(logfile),
+            "alive": True}
+
+
+def _spawn_early_exit(proc: subprocess.Popen, logfile: Path,
+                      wait: float = 1.5) -> dict | None:
+    """spawn 后短暂等一下，判断子进程是不是一启动就退了。
+
+    返回 None 表示还活着；否则返回 {"code": 退出码, "reason": 日志尾部}。
+    退出码 0 + 空日志是最典型的"批处理被 DETACHED 干掉"，要单独说明，
+    否则用户只会看到一句毫无信息量的 code=0。
+    """
+    try:
+        code = proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        return None
+    except Exception:
+        return None
+    try:
+        tail = logfile.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        tail = ""
+    if code == 0 and not tail:
+        reason = ("进程退出码 0 但没有任何输出：通常是 CLI 包装脚本（.cmd/.bat）"
+                  "没能正常执行，或 CLI 自身静默退出。检查 PATH 上的 codebuddy "
+                  "是否可执行：`codebuddy -p 你好`")
+    elif not tail and code in (5, 1920, 0xC0000142 - 2 ** 32):
+        # 零输出 + ACCESS_DENIED 的经典组合：daemon 自己没有可用的 console，
+        # 于是连 `cmd /c echo` 这种命令都起不来。这不是命令写错了。
+        reason = (f"无法创建子进程（code={code}, ACCESS_DENIED）：daemon 运行在没有 "
+                  f"console 的受限环境里，禁止它再派生子进程。\n"
+                  f"三种解法：\n"
+                  f"  1. 用 `wbm run <task>` 让当前终端直接托管会话，不经过 daemon 派生\n"
+                  f"  2. 在前台终端里跑 `python daemon.py`（有 console，可正常派生子进程）\n"
+                  f"  3. 在真实机器/容器里部署，避开沙箱对后台进程的派生限制")
+    else:
+        reason = tail[-400:] or "(无输出)"
+    return {"code": code, "reason": reason}
 
 
 ROUTES = {

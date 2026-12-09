@@ -56,6 +56,14 @@ CALL_ICON = {
 # ------------------------------------------------------------------ 传输层
 
 def _port() -> int | None:
+    # WBM_URL 优先：daemon spawn 子会话时会显式注入它，这样即使 port 文件
+    # 在子进程看来不可读（权限/路径差异），也能连上。
+    url = os.environ.get("WBM_URL", "")
+    if url:
+        try:
+            return int(url.rstrip("/").rsplit(":", 1)[1])
+        except (IndexError, ValueError):
+            pass
     try:
         return int(PORT_FILE.read_text(encoding="utf-8").strip())
     except Exception:
@@ -125,7 +133,17 @@ def cmd_up(args) -> int:
     py = sys.executable or "python"
     flags = 0
     if os.name == "nt":
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        # 用 CREATE_NO_WINDOW，绝对不能用 DETACHED_PROCESS。
+        #
+        # DETACHED_PROCESS 让 daemon 完全没有 console。daemon 自己不介意，
+        # 但它之后要 spawn 子会话，而 npm 装的 codebuddy 是 .cmd 批处理包装器，
+        # 批处理想要 console：没有 console 时 CreateProcess 直接 ACCESS_DENIED
+        # （退出码 5），零输出、几十毫秒就退——spawn 永远失败，且看不出原因。
+        #
+        # CREATE_NO_WINDOW 给 daemon 一个隐藏的 console，daemon 自身仍然不弹窗，
+        # 但它的子进程能继承到一个可用的 console。CREATE_NEW_PROCESS_GROUP 让它
+        # 不接收启动它的那个 shell 的 Ctrl+C。
+        flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     proc = subprocess.Popen(
         [py, str(HERE / "daemon.py"), "--port", str(args.port or 0)],
         stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -289,6 +307,32 @@ def cmd_report(args) -> int:
         print(r.get("error"), file=sys.stderr)
         return 1
     print("已上报")
+    return 0
+
+
+def cmd_asks(args) -> int:
+    """查看请示记录。默认只看待裁决，--status answered/all 看历史。"""
+    r = call("/asks", {"status": args.status, "session": getattr(args, "session", None)})
+    if not r.get("ok"):
+        print(r.get("error"), file=sys.stderr)
+        return 1
+    items = r.get("asks") or []
+    if getattr(args, "json", False):
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return 0
+    if not items:
+        print(f"（没有 {args.status} 状态的请示）")
+        return 0
+    for a in items:
+        head = f"{a['id']}  [{a.get('level','info')}] {a.get('session_name','?')}: {a.get('question','')}"
+        st = a.get("status")
+        if st == "answered":
+            head += f"  → {a.get('decision')}（by {a.get('answered_by','?')}）"
+            if a.get("reason"):
+                head += f" 理由：{a['reason']}"
+        else:
+            head += "  → 待裁决"
+        print(head)
     return 0
 
 
@@ -776,6 +820,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("inbox", help="Manager：查看待裁决")
     p.add_argument("--wait", type=float, default=0)
     p.set_defaults(fn=cmd_inbox)
+
+    p = sub.add_parser("asks", help="查看请示记录（含已裁决，用于对账/审计）")
+    p.add_argument("--status", default="pending", choices=["pending", "answered", "all"])
+    p.add_argument("--session", default=None)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_asks)
 
     p = sub.add_parser("status", help="全局状态")
     p.add_argument("--json", action="store_true")
