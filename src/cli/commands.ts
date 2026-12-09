@@ -254,18 +254,42 @@ export async function cmdDoctor(p: Parsed): Promise<CmdResult> {
   });
 
   // 2. endpoint + 端口
+  //
+  // 注意这里有三层判断，不能只有「活着/没活着」两层：
+  //
+  // - **活着**：正常。
+  // - **没活着 + 心跳也陈旧 + 锁里的 pid 已不存在**：残留文件。这是异常，
+  //   因为下一次调用会被残留的 endpoint 误导（`prepare` 会先读它）。
+  // - **从没启动过**（endpoint 不存在）：这是 L3 惰性设计的**正常状态**，
+  //   不是异常。机器刚启动、还没有任何会话碰过它时就是这样。
+  //
+  // 早先的实现把后两种都算成 ✗，于是用户装的当天、还没跑过任何命令时
+  // 一执行 `wbm doctor` 就看到「发现 2 项异常」—— 什么都没坏，纯粹吓人。
   const ep = await readEndpoint(ps.endpoint);
+  const { readHeartbeat, isFresh } = await import('../gate/liveness.ts');
+  const hbEarly = await readHeartbeat(straw.home);
+
   if (!ep) {
-    checks.push({ name: 'endpoint', ok: false, detail: '不存在（Gate 未运行或已停机）' });
-  } else {
-    const p = await pingGate(ep);
     checks.push({
       name: 'endpoint',
-      ok: p.alive,
-      detail: p.alive
-        ? `127.0.0.1:${ep.port} nonce 匹配`
-        : `127.0.0.1:${ep.port} 无响应或 nonce 不符（残留文件？）`,
+      ok: true,
+      detail: '未运行（正常：L3 惰性，下次调用自动拉起）',
     });
+  } else {
+    const p = await pingGate(ep);
+    if (p.alive) {
+      checks.push({ name: 'endpoint', ok: true, detail: `127.0.0.1:${ep.port} nonce 匹配` });
+    } else {
+      // 没应答。要分清是「残留」还是「刚起还没 listen」。
+      const stale = !isFresh(hbEarly, Date.now());
+      checks.push({
+        name: 'endpoint',
+        ok: false,
+        detail: `127.0.0.1:${ep.port} 无响应（残留文件：心跳${
+          stale ? '已陈旧' : '还新鲜，可能正在启动'
+        }）—— 执行 wbm restart 清理`,
+      });
+    }
   }
 
   // 3. 端口占用情况（可见地告诉用户「固定端口为什么可能失败」）
@@ -290,15 +314,21 @@ export async function cmdDoctor(p: Parsed): Promise<CmdResult> {
   //
   // 这条的价值在于区分「进程死了」与「进程活着但没 listen」——
   // 只看 ping 的话这两种是同一个结果，但处置完全不同。
-  const { readHeartbeat, isFresh } = await import('../gate/liveness.ts');
-  const hb = await readHeartbeat(straw.home);
+  //
+  // 只在**Gate 本应活着**时才把它当异常：endpoint 不存在（从未启动）时
+  // 心跳陈旧是必然的，报成 ✗ 就是纯粹吓人。
+  const hb = hbEarly;
+  const hbExpected = ep !== null;
   checks.push({
     name: 'heartbeat',
-    ok: hb === null || isFresh(hb, Date.now()),
+    ok: hb === null ? !hbExpected : isFresh(hb, Date.now()) || !hbExpected,
     detail:
       hb === null
-        ? '无（Gate 从未启动过）'
-        : `${isFresh(hb, Date.now()) ? '新鲜' : '陈旧'} pid=${hb.pid} ${Math.round((Date.now() - hb.ts) / 1000)}s 前`,
+        ? hbExpected
+          ? '无（endpoint 存在但心跳缺失，可疑）'
+          : '无（Gate 还没启动过，正常）'
+        : `${isFresh(hb, Date.now()) ? '新鲜' : '陈旧'} pid=${hb.pid} ${Math.round((Date.now() - hb.ts) / 1000)}s 前` +
+          (hbExpected && !isFresh(hb, Date.now()) ? '（进程可能已退出）' : ''),
   });
 
   // 3c. 钩子：没装不是错误，但必须说清代价
