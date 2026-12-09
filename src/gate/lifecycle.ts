@@ -18,7 +18,8 @@ import { VERSION } from '../core/paths.ts';
 import { newNonce } from '../core/ids.ts';
 import { acquireLock, type LockHandle } from './singleton.ts';
 import { clearEndpoint, readEndpoint, writeEndpoint } from './endpoint.ts';
-import { pickPort } from './ports.ts';
+import { describeNoPort, scanPorts } from './ports.ts';
+import { PORT_SCAN_RANGE, portBase } from '../core/paths.ts';
 import { readIntent } from './intent.ts';
 
 export const SHUTDOWN_TIMEOUT_MS = 8_000;
@@ -131,10 +132,18 @@ export async function acquireGate(
     return { ok: false, reason: 'already-running', endpoint: existing };
   }
 
-  const picked = await pickPort();
-  if (!picked) {
-    return { ok: false, reason: 'no-port', detail: '端口全部被占用' };
+  const base = portBase();
+  const scanned = await scanPorts(base, PORT_SCAN_RANGE);
+  if (scanned.port === null) {
+    // 必须区分「被占用」和「被系统拒绝」：后者在预留端口段上，
+    // 端口是空的，告诉用户"去查谁占了"会让他白找一场。
+    return {
+      ok: false,
+      reason: 'no-port',
+      detail: describeNoPort(base, PORT_SCAN_RANGE, scanned.denied),
+    };
   }
+  const picked = { port: scanned.port, skipped: scanned.skipped };
 
   const nonce = newNonce();
   const acquired = await acquireLock({
