@@ -1,0 +1,23 @@
+{
+  "name": "wbm",
+  "version": "2.0.0",
+  "description": "Multi-agent session message gate with bounded adjudication",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20.11"
+  },
+  "bin": {
+    "wbm": "./bin/wbm.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test --experimental-strip-types tests/*.test.ts",
+    "test:watch": "node --test --watch --experimental-strip-types tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "lint:timeout": "node scripts/check-timeouts.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
