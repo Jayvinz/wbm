@@ -1,0 +1,492 @@
+# wbm —— WorkBuddy 多会话编排
+
+让普通会话通过一句话接入常驻 Manager 的监管。
+
+## 它解决的真实问题
+
+两个 WorkBuddy 会话之间**不能直接通信**。每个会话是独立的上下文窗口，
+A 的模型无法给 B 发消息，也没有任何 API 能把 A「升级」成 B 的上级。
+
+所以「提示词让它接入监管」在提示词层面是做不到的。本项目的做法是：
+
+> **提示词负责表态，常驻进程负责落实。**
+
+会话在聊天里说「我加入监管」，只是声明意图；真正让它受控的，
+是它每一步都执行 `wbm` 命令。**这是唯一能让提示词产生实际约束力的方式。**
+
+## 架构
+
+```
+        ┌──────────────────────────────┐
+        │  wbm daemon（唯一常驻主体）   │
+        │  状态 / 规则 / 指令队列       │
+        └───┬──────┬──────┬──────┬─────┘
+            │      │      │      │
+         会话A   会话B  会话C   Manager
+         (auto) (agent) (human) (LLM)
+```
+
+- 会话不是进程，daemon 才是。会话只是 HTTP 客户端。
+- 会话之间零直连，所有消息经 daemon 中转。
+- daemon 重启后，所有会话一律标记 `offline`，避免幽灵活跃。
+
+## 快速开始
+
+```bash
+# 1. 启动常驻进程（后台，脱离终端）
+python wbm.py up
+
+# 2. 普通会话接入监管
+python wbm.py join --name 写周报 --policy auto
+
+# 3. 受管会话遇到问题/想停下时——这是"受管"的实质
+python wbm.py ask "要不要删掉旧版本文件" --level high
+#   -> 阻塞，直到有裁决返回
+
+# 4. Manager 侧查看并裁决
+python wbm.py inbox
+python wbm.py answer a_44b4cf1528 stop --reason "不可逆，交人工"
+
+# 5. 全局视图
+python wbm.py status
+```
+
+## 三种监管强度
+
+| policy | 谁裁决 | 适用 |
+|---|---|---|
+| `auto` | 规则引擎立即裁决 | 真正无人值守，值班经理 |
+| `agent` | 排队等 Manager 会话（LLM） | 需要判断力，但要有人兜底 |
+| `human` | 排队等人工 | 高风险操作 |
+
+规则在 `~/.wbm/policy.json`，支持按会话名覆盖。
+`critical` 级别有硬护栏：**任何规则都不能自动放行 critical**。
+
+## 软约束与硬约束（重要）
+
+很多人以为"把提示词写进会话"就管住了，其实只是**软约束**——模型可能忘记、
+可能理解偏、可能为了完成任务而"灵活变通"。真正拦住它需要 hook。
+
+| 层 | 机制 | 强度 | 失效条件 |
+|---|---|---|---|
+| 软约束 | `SKILL.md` + 提示词 | agent **知道**该请示 | 模型不照做，或上下文太长忘了 |
+| 硬约束 | `PreToolUse` hook | 动手**前**同步拦截 | daemon 不可达（默认 fail-open） |
+
+只装技能不装 hook，等于"希望它自觉"。要真的拦住，两层都装。
+
+### Skill（软层）
+
+`SKILL.md` 让 agent 在合适的时机想到 wbm：多会话、要人盯、跨会话协商、
+要看全局状态。它解决的是**可发现性**——不装技能，agent 根本不知道有这个工具。
+
+### Hook（硬层）
+
+`hooks/wbm_hook.py` 挂在 `PreToolUse` 上，在工具真正执行前同步询问 wbm。
+关键性质：
+
+- **只有已 join 的会话被管**，其他会话完全不受影响（技能是全局的，不能误伤）
+- 只拦写操作（`Bash`/`Write`/`Edit`/`WebFetch`/`Agent`），`Read`/`Glob`/`Grep` 直接放行
+- `rm -rf`、`git push --force`、`drop table` 等升到 `critical`；
+  policy 的 critical 硬护栏**不允许自动放行**，`auto` 策略下也照样拦住
+- 放行时把裁决理由回传模型（`[wbm] 放行（by）：reason`），让它知道有人在看
+- 拦截时返回 **退出码 2**，stderr 作为拒绝理由回给模型
+
+配置（`~/.workbuddy/settings.json`）：
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|WebFetch|Agent",
+        "hooks": [
+          { "type": "command",
+            "command": "python \"<wbm 目录>/hooks/wbm_hook.py\"" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### 失败姿态：默认 fail-open
+
+daemon 挂了怎么办？默认**放行**并留痕。理由：监管进程崩溃不应该让整个
+agent 一起瘫掉，那是把可用性绑在一个非关键路径上。
+
+需要严格时设 `WBM_HOOK_STRICT=1`（或 hook 加 `--strict`），改为 fail-closed。
+
+一个真实的坑：早期版本把 `/ask` 的 HTTP 超时和客户端超时设成一样，
+结果客户端先断，`r is None`，超时分支永远走不到——**静默放行且不留痕**。
+现在服务端 `ask_timeout = 客户端超时 - 3s`，保证 daemon 先返回明确结果。
+
+## 会话内如何被约束（提示词版）
+
+不装 hook 时，至少把这段写进会话提示词（或 `CODEBUDDY.md`）：
+
+```
+你已接入 wbm 监管。必须遵守：
+1. 每完成一个步骤、以及任何删除/覆盖/外发操作之前，执行：
+     wbm ask "<你要做什么>" --level high
+2. 退出码 0 = 继续；3 = 必须停止；5 = 无人裁决，暂停并等待。
+3. 每完成一步执行 wbm report "<完成了什么>" 上报。
+4. 收到 wbm poll 返回的指令时，无条件优先执行。
+```
+
+退出码约定是这个机制能被脚本化的关键：
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | `continue` 放行 |
+| 3 | `stop` 必须停止 |
+| 4 | `escalate` 升级人工 |
+| 5 | 超时无人裁决，应暂停 |
+
+## 命令一览
+
+| 命令 | 作用 |
+|---|---|
+| `up` / `down` | 启停常驻守护进程 |
+| `join --name X --policy auto` | 接入监管 |
+| `leave` | 离开监管 |
+| `ask "问题" --level high` | 阻塞等裁决（核心） |
+| `poll --wait 25` | 长轮询收指令 |
+| `direct 目标 "指令"` | Manager 下发指令 |
+| `answer ID continue` | 裁决 |
+| `report "进度"` | 上报 |
+| `inbox` | Manager 看待裁决队列 |
+| `status [--json]` | 全局状态 |
+| `spawn "任务" --name X` | Manager 启动新 headless 会话 |
+| `card` / `a2a-ask` / `a2a-answer` / `a2a-get` / `a2a-cancel` / `a2a-list` | A2A 协议接口 |
+| `call` / `accept` / `reject` / `hangup` / `say` | 会话间通话 |
+| `observe` / `unobserve` | 旁听活跃通话（只读） |
+| `export --fmt md\|html\|json` | 导出通话时间线 |
+| `replay [--fast] [--speed N]` | 终端逐条回放 |
+| `panel` | 打开实时监控面板 |
+
+## 已验证
+
+- 两会话同时接入，状态互不干扰
+- `auto` 策略：危险操作拦截、普通疑问放行、critical 强制拦截
+- `agent` 策略：会话阻塞 → Manager 实时裁决 → 会话被唤醒
+- Manager 主动下发指令，会话 `poll` 收到且不重复投递
+- 离开监管后拒绝请示
+- daemon 重启后状态持久化，在线会话降级为 `offline`
+- 通话：三态握手、审批链路 `pending_manager → ringing → active → closed`
+- 消息：`sent → delivered → read` 完整流转，未读即断标记 `unread_dropped`
+- 旁听：收到消息带 `[旁听]` 前缀，发言被拒、挂断被允许
+- 导出：md / json / html 三格式同源，HTML 播放器可调速拖动
+- 面板：SSE 实时推送 + 4s 兜底轮询，可直接裁决/代接/挂断/旁听/下发指令
+- 越权边界：非参与方发言/挂断被拒，面板越权需显式 `operator: true`
+- hook：未接入会话不干预、只读工具直接放行、`rm -rf` 拦为 `EXIT=2`
+- hook：`auto` 策略下 critical 仍被拦，规则不得自动放行
+- hook：daemon 不可达时 fail-open 放行 / `--strict` 时 fail-closed 拦截
+- hook：裁决超时留痕且 daemon 无残留 pending
+
+## 与 Agent Teams 的区别
+
+WorkBuddy Code 自带的 Agent Teams 是**单会话内**的多智能体协作（team-lead 在同一个
+上下文里生成成员）。wbm 管的是**跨会话、跨进程**，且 Manager 可以长期常驻，
+不依赖某个会话活着。两者互补：团队内部用 Agent Teams，团队之间用 wbm。
+
+---
+
+# A2A 协议支持
+
+wbm 同时暴露**标准 A2A v1.0** 接口。这不是包装一层好看，而是因为协议里有现成的概念对位：
+
+| A2A 概念 | 在 wbm 里是什么 |
+|---|---|
+| `TASK_STATE_INPUT_REQUIRED` | 会话卡住、等 Manager 裁决 |
+| `Artifact` | 裁决结果（decision / reason / decidedBy） |
+| `contextId` | 会话，同一会话的多轮请示归到一组 |
+| `tasks/cancel` | 强制终止某个挂起请示 |
+
+「会话有问题先问 Manager」不再是我自造的概念，而是**协议里有名字的状态**。
+好处是任何 A2A 客户端都能直接接管，不依赖我的 CLI。
+
+## 端点
+
+| 路径 | 作用 |
+|---|---|
+| `/.well-known/agent-card.json` | Agent Card 发现（也兼容 `/agent.json`） |
+| `/a2a` | JSON-RPC 2.0 端点，单个和批量请求都支持 |
+
+## 方法映射
+
+| A2A 方法 | 行为 |
+|---|---|
+| `message/send`（无 taskId） | 新建请示，按策略裁决 |
+| `message/send`（带 taskId） | 答复，恢复 `INPUT_REQUIRED` 的任务 |
+| `tasks/get` | 查任务状态与 Artifact |
+| `tasks/cancel` | 取消挂起任务 → `CANCELED` |
+| `tasks/list` | 按 contextId 列举 |
+| `message/stream` | 显式拒绝，返回 `-32004` |
+
+## 状态映射
+
+| 内部状态 | A2A 状态 |
+|---|---|
+| pending | `TASK_STATE_INPUT_REQUIRED` |
+| continue | `TASK_STATE_COMPLETED` |
+| stop | `TASK_STATE_CANCELED` |
+| escalate | `TASK_STATE_AUTH_REQUIRED` |
+| timeout | `TASK_STATE_FAILED` |
+
+## 用法
+
+```bash
+wbm card                     # 看 Agent Card
+wbm a2a-ask "要不要发出去" --level high --context sX
+wbm a2a-list                 # 列出所有 task
+wbm a2a-answer <taskId> "同意，但先去第三页"
+wbm a2a-get <taskId>         # 看终态与 Artifact
+wbm a2a-cancel <taskId>
+```
+
+纯外部客户端（不经过 wbm）也能直接用：
+
+```bash
+curl -s http://127.0.0.1:PORT/.well-known/agent-card.json
+
+curl -s -X POST http://127.0.0.1:PORT/a2a \
+  -H "Content-Type: application/json" -H "A2A-Version: 1.0" \
+  -d '{"jsonrpc":"2.0","id":"1","method":"message/send","params":{
+        "message":{"messageId":"m1","role":"ROLE_USER","contextId":"sX",
+                   "parts":[{"data":{"question":"要不要清空缓存","level":"high"}}]}}}'
+```
+
+## 一个设计取舍
+
+A2A Task **不另建状态机**，而是对内部 `asks` 的投影。原因是双份真相必然不一致。
+代价是 A2A 的 `submitted` 态在这里没有实际停留时间（新请示直接进裁决或
+`INPUT_REQUIRED`），属于有意简化，不是遗漏。
+
+## 已通过 A2A 验证
+
+- Agent Card 可发现，`supportedInterfaces` 同时声明 JSONRPC 与 HTTP+JSON
+- 请示 → `INPUT_REQUIRED` → 同 taskId 追加消息 → `COMPLETED`，Artifact 正确
+- `critical` + 危险词 → `CANCELED`，理由带命中规则
+- `tasks/cancel` 把挂起任务置为 `CANCELED`
+- 未知 taskId → `-32001`；streaming → `-32004`
+- 外部 curl 客户端全程可用，未注册 contextId 自动登记
+
+---
+
+# 会话间通话（call）
+
+普通会话不能直接找另一个会话说话——协议上不允许，技术上也没通道。
+所以要经过 **Manager 中转的、需要对方同意的双向通话**。
+
+## 为什么必须走 Manager
+
+如果允许任意会话直接建连，等于绕过了监管：一个受管会话可以随时拉个"同伙"
+私聊，Manager 完全不知情。所以通话的默认路径是**申请 → 审批 → 响铃 → 同意 → 建连**，
+Manager 是必经节点，但它默认放行（只在 `--via-manager` 时阻塞审批）。
+
+## 状态机
+
+```
+  pending_manager ──forward──> ringing ──accept──> active ──hangup──> closed
+         │                       │                    │
+         └──过期──> expired      ├──reject──> rejected│
+                                 └──过期──> expired  └──过期──> closed
+```
+
+三态握手是核心：**申请方无法单方面建立通道**。这一点和 A2A 的
+`INPUT_REQUIRED` 是同一个思路——停住、等对方表态、再继续。
+
+## 用法
+
+```bash
+# 前端会话申请与后端通话
+wbm call 后端 --reason "接口字段对不上" --session sFE
+
+# 需要 Manager 先过一道
+wbm call 后端 --reason "想改 schema" --via-manager --session sFE
+
+# 后端查看有没有人来电
+wbm incoming --session sBE
+
+# 同意 / 拒接
+wbm accept c_5392e31bc3 --session sBE
+wbm reject c_5392e31bc3 --reason "风险太高" --session sBE
+
+# 双向对话（两侧地位完全对等）
+wbm say c_5392e31bc3 "用 camelCase 还是 snake_case？" --session sFE
+wbm say c_5392e31bc3 "统一 camelCase" --session sBE
+
+# 收消息（通话消息走同一个 poll 队列）
+wbm poll --session sFE
+
+# 挂断 + 复盘
+wbm hangup c_5392e31bc3 --session sFE
+wbm call-info c_5392e31bc3
+```
+
+| 命令 | 作用 |
+|---|---|
+| `call <目标> --reason` | 申请通话 |
+| `--via-manager` | 先经 Manager 审批 |
+| `accept` / `reject` / `hangup` | 接听 / 拒接 / 挂断 |
+| `say <call_id> "内容"` | 发言，投给对端 |
+| `incoming` | 待接来电 |
+| `calls [--all]` | 通话列表 |
+| `call-info` | 详情含完整消息记录 |
+| `forward <call_id>` | Manager 批准转达 |
+
+## 关键约束（都已实测）
+
+| 约束 | 行为 |
+|---|---|
+| 非参与方发言 | 拒绝，`非通话参与方不能发言` |
+| 挂断后发言 | 拒绝，`通道已不可用（closed）` |
+| 自己呼叫自己 | 拒绝 |
+| 目标不存在 | 拒绝 |
+| 同一对会话重复申请 | 复用未结束的那条，不重复响铃 |
+| 响铃无人接 | TTL（默认 120s）后 `expired` |
+| 通话超长 | `session_ttl`（默认 3600s）后 `closed` |
+| daemon 重启 | 所有未结束通话强制 `closed`，通道不跨进程存活 |
+
+## 一个必须注意的联动
+
+会话卡在等裁决（`blocked`）时，仍然**必须能收到来电**，否则一个正在等人的
+会话永远不知道有人在找它。所以通话事件会打断 `blocked` 投递。
+
+但反过来有个坑：`poll` 曾会把 `blocked` 直接改成 `working`，
+导致「有人等你确认」这件事被掩盖。已修正为：**poll 后重新检查是否仍有待裁决 ask**，
+有则维持 `blocked`。
+
+## 与 A2A 的关系
+
+两者解决不同层面的问题，不要混用：
+
+| | 管什么 | 谁在两端 |
+|---|---|---|
+| `ask` / A2A Task | 会话向**监管方**请示 | 会话 ↔ Manager |
+| `call` | 会话向**平级会话**协商 | 会话 ↔ 会话 |
+
+一句话：`ask` 是向上请示，`call` 是横向协商。`call` 的申请在
+`--via-manager` 模式下仍然经过 `ask` 那套审批，两层是叠加而非替代。
+
+# 消息级确认（已读 / 送达）
+
+`say` 默认会**等到对方把消息取走**才返回，而不是发进队列就宣告成功。
+发出去 ≠ 对方看到，这个区别在跨会话协作里是关键。
+
+```
+sent ──投递到对端队列──> delivered ──对端 poll 取走──> read
+                                                └── 未读就挂断 ──> unread_dropped
+```
+
+```bash
+# 默认：最多等 3 秒已读，超时如实报告仍是 delivered
+wbm say c_xxx "接口字段确认一下" --session sFE
+# msg_225c164683  已送达  -> sBE
+# msg_225c164683  仍是已送达（对方未取走）
+
+# 不等，发完就走
+wbm say c_xxx "仅供参考" --no-wait
+```
+
+`delivered` 在消息刚落队列时写入，`read` 由对端 `poll` 触发回写
+（`calls.mark_read()`），时间戳都留在 `log[]` 里，导出时能看到每条消息
+停留了多久才被读。通话结束时仍未读的消息不会被悄悄丢弃，而是标记为
+`unread_dropped` 并计入 `unreadDropped` 统计。
+
+# 通话时间线导出与回放
+
+三种格式，同一份数据源（`timeline.build()`），保证导出与回放不会各说一套。
+
+```bash
+wbm export c_xxx --fmt md            # 落盘到 ~/.wbm/exports/
+wbm export c_xxx --fmt html          # 自包含播放器，双击即开
+wbm export c_xxx --fmt json --stdout # 管道给别的工具
+wbm replay c_xxx                     # 终端里按真实时间间隔逐条重放
+wbm replay c_xxx --fast              # 不等待，直接全部列出
+wbm replay c_xxx --speed 4           # 4 倍速
+```
+
+`html` 产物是**单文件**，无外部依赖、无构建步骤，内含播放/暂停、上一条/
+下一条、进度条拖动、0.5x–8x 调速。数据以 JSON 注入 `__DATA__` 占位符，
+注入时转义 `</` 防止提前闭合 script。
+
+时间线不只是消息列表，还包含事件（发起/接听/结束）、**相对时间偏移**、
+以及 `gaps`——静默超过 30 秒的区间会被单独标出来，复盘时一眼看到
+"这里双方卡了 4 分钟"。
+
+```json
+{
+  "stats": {"messages": 4, "read": 4, "unreadDropped": 0, "longestGap": 0},
+  "gaps": [],
+  "timeline": [
+    {"offset": 0.0,  "kind": "apply",  "who": "前端"},
+    {"offset": 9.7,  "kind": "accept", "who": "后端"},
+    {"offset": 14.7, "kind": "say",    "who": "前端", "status": "read"}
+  ]
+}
+```
+
+# Manager 旁听活跃通话
+
+Manager（或任何有 `call_id` 的会话）可以旁听进行中的通话，**只读**。
+
+```bash
+wbm observe c_xxx   --session sMG   # 开始旁听
+wbm poll            --session sMG   # 收到的消息带 [旁听] 前缀
+wbm unobserve c_xxx --session sMG   # 停止旁听
+```
+
+旁听的语义边界很明确：
+
+| 行为 | 结果 |
+|---|---|
+| 收到后续所有消息 | 是，前缀 `[旁听]` |
+| 发言 | 拒绝，`旁听者不能发言，只能观察` |
+| 挂断 | 允许（旁听者也在 `close` 的 allowed 集合里） |
+| 追溯旁听前的消息 | 不补发，旁听只对之后的消息生效 |
+
+不补发是刻意的：旁听是"现在开始看"，不是"把历史也给你"，否则
+Manager 会误以为自己是当事人。
+
+# 实时监控面板
+
+```bash
+wbm panel          # 打开 http://127.0.0.1:<port>/
+wbm panel --no-open  # 只打印地址
+```
+
+单页 HTML，无构建步骤，直接由 daemon 在 `/` 提供。五块内容：
+
+| 区域 | 显示 | 可操作 |
+|---|---|---|
+| 会话 | 状态、策略、asks 数、最后动作 | — |
+| 通话 | 状态、参与方、消息数、旁听者 | 代接 / 挂断 / 旁听 / 回放 |
+| 待裁决 | 级别、申请人、问题 | 放行 / 停止 / 升级 |
+| 下发指令 | 选目标 + 输入框 | 直接投递到会话 poll 队列 |
+| 实时事件流 | 全部事件（含 `poll.deliver`） | — |
+
+数据有**两条通路**：`EventSource('/stream')` 实时推送，加上 4 秒兜底轮询。
+SSE 挂掉时页面顶部会显示"已断开，重连中"，轮询仍然保证数据不冻结——
+纯 SSE 方案在网络抖动时会静默失效，这是刻意的冗余。
+
+面板的越权操作（挂断别人的通话）走显式 `operator: true`，不是靠猜测某个
+特殊名字绕过权限校验。`accept` 则以被叫方身份代接，保留"只有被叫方可以
+接听"的约束不被破坏。
+
+## 事件总线
+
+面板与导出的底层是 `events.py` 的环形缓冲（`MAX_EVENTS = 2000`）。
+`log_event()` 双写文件与总线，但**只发一次**——早期版本在 `op_poll` 里
+`log_event` 之后又手动 `BUS.publish` 了一次，导致面板上每个 `poll.deliver`
+都出现两条完全相同的帧。已修正。
+
+| 端点 | 用途 |
+|---|---|
+| `GET /stream?since=N` | SSE，带 `retry: 2000`，15s 心跳 ping |
+| `GET /` `/panel` | 监控面板 |
+| `GET /export/<id>?fmt=` | 直接下载时间线（html/md/json） |
+| `POST /events` | 拉取事件（`since` 或 `limit`） |
+
+
+

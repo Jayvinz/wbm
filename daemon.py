@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""
+wbm daemon —— 常驻的会话编排服务。
+
+设计要点
+--------
+1. daemon 是唯一常驻主体，其他会话都是它的客户端。
+2. 会话无法互相发消息，只能通过 daemon 中转。
+3. 会话"加入监管"的唯一实质动作是：每步操作前调用 /ask 阻塞等待裁决。
+
+HTTP + JSON，仅用标准库。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import a2a
+import calls as calls_mod
+import events as events_mod
+import panel as panel_mod
+import policy as policy_mod
+import timeline as timeline_mod
+
+BUS = events_mod.BUS
+
+HOME = Path(os.environ.get("WBM_HOME") or (Path.home() / ".wbm"))
+STATE_FILE = HOME / "state.json"
+PORT_FILE = HOME / "port"
+LOG_FILE = HOME / "events.log"
+PID_FILE = HOME / "daemon.pid"
+
+DEFAULT_ASK_TIMEOUT = 300.0
+DEFAULT_POLL_TIMEOUT = 25.0
+
+
+def now() -> float:
+    return time.time()
+
+
+def log_event(kind: str, payload: dict) -> None:
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"ts": now(), "kind": kind, **payload}, ensure_ascii=False)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    # 同一份事件双写：文件用于事后审计，总线用于实时推送
+    try:
+        BUS.publish(kind, **payload)
+    except Exception:
+        pass
+
+
+class Store:
+    """进程内状态 + 原子落盘。所有可变状态都在 self.lock 保护下。"""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.conds: dict[str, threading.Condition] = {}
+        self.ask_cond = threading.Condition(self.lock)
+        self.sessions: dict[str, dict] = {}
+        self.asks: dict[str, dict] = {}
+        self.calls: dict[str, dict] = {}
+        self.load()
+
+    def cond(self, sid: str) -> threading.Condition:
+        c = self.conds.get(sid)
+        if c is None:
+            c = threading.Condition(self.lock)
+            self.conds[sid] = c
+        return c
+
+    def load(self) -> None:
+        if not STATE_FILE.exists():
+            return
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        self.sessions = data.get("sessions", {}) or {}
+        self.asks = data.get("asks", {}) or {}
+        self.calls = data.get("calls", {}) or {}
+        for s in self.sessions.values():
+            # 重启后一律视为离线，避免幽灵活跃
+            if s.get("state") not in ("left", "exited"):
+                s["state"] = "offline"
+        # 重启后仍是 active 的通话一律挂断，通道无法跨进程存活
+        for c in self.calls.values():
+            if c.get("status") in ("pending_manager", "ringing", "active"):
+                c["status"] = "closed"
+                c["end_reason"] = c.get("end_reason") or "daemon 重启，通道失效"
+
+    def persist(self) -> None:
+        HOME.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        payload = {"sessions": self.sessions, "asks": self.asks,
+                   "calls": self.calls, "saved_at": now()}
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+
+
+STORE = Store()
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:10]}"
+
+
+# ---------------------------------------------------------------- 会话操作
+
+def op_join(body: dict) -> dict:
+    name = (body.get("name") or "").strip()
+    kind = body.get("kind") or "worker"
+    sid = (body.get("session") or "").strip() or new_id("s")
+    with STORE.lock:
+        old = STORE.sessions.get(sid)
+        s = {
+            "id": sid,
+            "name": name or (old or {}).get("name") or sid,
+            "kind": kind,
+            "state": "idle",
+            "policy": body.get("policy") or (old or {}).get("policy") or "auto",
+            "cwd": body.get("cwd") or "",
+            "pid": body.get("pid") or 0,
+            "joined_at": (old or {}).get("joined_at") or now(),
+            "last_seen": now(),
+            "last_action": "",
+            "asks_total": (old or {}).get("asks_total", 0),
+            "pending": (old or {}).get("pending", []),
+        }
+        STORE.sessions[sid] = s
+        STORE.persist()
+        STORE.cond(sid).notify_all()
+    log_event("join", {"session": sid, "name": s["name"], "kind": kind})
+    rules = policy_mod.describe(s["policy"])
+    return {"ok": True, "session": sid, "name": s["name"], "policy": s["policy"], "policy_summary": rules}
+
+
+def op_leave(body: dict) -> dict:
+    sid = body.get("session")
+    with STORE.lock:
+        s = STORE.sessions.get(sid)
+        if not s:
+            return {"ok": False, "error": "unknown session"}
+        s["state"] = "left"
+        s["last_seen"] = now()
+        STORE.persist()
+        STORE.cond(sid).notify_all()
+    log_event("leave", {"session": sid})
+    return {"ok": True}
+
+
+def op_heartbeat(body: dict) -> dict:
+    sid = body.get("session")
+    with STORE.lock:
+        s = STORE.sessions.get(sid)
+        if not s:
+            return {"ok": False, "error": "unknown session, please join first"}
+        s["last_seen"] = now()
+        if body.get("state") and s["state"] != "left":
+            s["state"] = body["state"]
+        if body.get("action"):
+            s["last_action"] = body["action"]
+        STORE.persist()
+    return {"ok": True}
+
+
+def op_poll(body: dict) -> dict:
+    """长轮询：拿到发给本会话的指令。"""
+    sid = body.get("session")
+    timeout = float(body.get("wait") or DEFAULT_POLL_TIMEOUT)
+    timeout = max(0.0, min(timeout, 120.0))
+    with STORE.lock:
+        s = STORE.sessions.get(sid)
+        if not s:
+            return {"ok": False, "error": "unknown session, please join first"}
+        cond = STORE.cond(sid)
+        deadline = now() + timeout
+        while not s.get("pending"):
+            remain = deadline - now()
+            if remain <= 0:
+                break
+            cond.wait(remain)
+            s = STORE.sessions.get(sid) or {}
+            if not s or s.get("state") == "left":
+                break
+        out = s.get("pending", [])
+        s["pending"] = []
+        s["last_seen"] = now()
+        # 不能在 poll 时无脑改成 working：会话可能仍卡在等裁决，
+        # 那样会掩盖"有人等你确认"这个事实。
+        if s.get("state") not in ("left", "exited"):
+            still_pending = any(
+                a.get("session") == sid and a.get("status") == "pending"
+                for a in STORE.asks.values()
+            )
+            s["state"] = "blocked" if still_pending else "working"
+        # 取走消息即视为已读，回写通话消息状态
+        if out:
+            calls_mod.mark_read(STORE, sid, out)
+        STORE.persist()
+    if out:
+        # log_event 内部已经 BUS.publish，这里不能再发一次，否则面板收到重复帧
+        log_event("poll.deliver", {"session": sid, "count": len(out)})
+    return {"ok": True, "directives": out}
+
+
+def op_direct(body: dict) -> dict:
+    """Manager 向某个会话下发指令。"""
+    target = body.get("target")
+    text = (body.get("text") or "").strip()
+    if not target or not text:
+        return {"ok": False, "error": "target and text required"}
+    with STORE.lock:
+        s = STORE.sessions.get(target)
+        if not s:
+            # 允许按名字下发
+            for cand in STORE.sessions.values():
+                if cand.get("name") == target:
+                    s = cand
+                    target = cand["id"]
+                    break
+        if not s:
+            return {"ok": False, "error": f"no such session: {target}"}
+        item = {
+            "id": new_id("d"),
+            "text": text,
+            "from": body.get("from") or "manager",
+            "at": now(),
+        }
+        s.setdefault("pending", []).append(item)
+        STORE.persist()
+        STORE.cond(target).notify_all()
+    log_event("direct", {"target": target, "text": text[:200]})
+    return {"ok": True, "delivered_to": target, "directive": item}
+
+
+def op_ask(body: dict) -> dict:
+    """
+    核心端点：会话遇到问题/想停下来时调用，阻塞等待 Manager 裁决。
+
+    policy=auto  -> daemon 内规则引擎立即裁决（真正无人值守）
+    policy=agent -> 排队等 Manager 会话调用 /watch + /answer
+    policy=human -> 排队等人工 wb answer
+    """
+    sid = body.get("session")
+    question = (body.get("question") or "").strip()
+    if not question:
+        return {"ok": False, "error": "question required"}
+    timeout = float(body.get("timeout") or DEFAULT_ASK_TIMEOUT)
+    with STORE.lock:
+        s = STORE.sessions.get(sid)
+        if not s:
+            return {"ok": False, "error": "unknown session, please join first"}
+        ask = {
+            "id": new_id("a"),
+            "session": sid,
+            "session_name": s.get("name"),
+            "question": question,
+            "options": body.get("options") or [],
+            "context": body.get("context") or "",
+            "level": body.get("level") or "info",
+            "status": "pending",
+            "decision": None,
+            "reason": None,
+            "created_at": now(),
+            "answered_at": None,
+            "answered_by": None,
+        }
+        STORE.asks[ask["id"]] = ask
+        s["asks_total"] = s.get("asks_total", 0) + 1
+        s["state"] = "blocked"
+        s["last_action"] = question[:120]
+        STORE.persist()
+        STORE.ask_cond.notify_all()
+
+        decision, reason, by = policy_mod.decide(s, ask)
+        if decision:
+            ask.update(status="answered", decision=decision, reason=reason,
+                       answered_by=by, answered_at=now())
+            s["state"] = "working"
+            STORE.persist()
+            log_event("ask.auto", {"ask": ask["id"], "session": sid,
+                                   "decision": decision, "reason": reason})
+            return {"ok": True, "ask_id": ask["id"], "decision": decision,
+                    "reason": reason, "status": "answered", "by": by}
+
+        deadline = now() + timeout
+        cond = STORE.ask_cond
+        while ask["status"] == "pending":
+            remain = deadline - now()
+            if remain <= 0:
+                break
+            cond.wait(remain)
+        if ask["status"] == "answered":
+            s["state"] = "working"
+            STORE.persist()
+            return {"ok": True, "ask_id": ask["id"], "decision": ask["decision"],
+                    "reason": ask["reason"], "status": "answered",
+                    "by": ask["answered_by"]}
+        ask["status"] = "timeout"
+        s["state"] = "blocked"
+        STORE.persist()
+        log_event("ask.timeout", {"ask": ask["id"], "session": sid})
+        return {"ok": True, "ask_id": ask["id"], "decision": None,
+                "reason": "manager 未在超时前裁决", "status": "timeout"}
+
+
+def op_answer(body: dict) -> dict:
+    ask_id = body.get("ask_id")
+    decision = (body.get("decision") or "").strip()
+    if not ask_id or not decision:
+        return {"ok": False, "error": "ask_id and decision required"}
+    with STORE.lock:
+        ask = STORE.asks.get(ask_id)
+        if not ask:
+            return {"ok": False, "error": "unknown ask"}
+        if ask["status"] == "answered":
+            return {"ok": True, "already": True, "decision": ask["decision"]}
+        ask.update(status="answered", decision=decision,
+                   reason=body.get("reason") or "",
+                   answered_by=body.get("by") or "manager",
+                   answered_at=now())
+        s = STORE.sessions.get(ask["session"])
+        if s:
+            s["state"] = "working"
+        STORE.persist()
+        STORE.ask_cond.notify_all()
+    log_event("ask.answer", {"ask": ask_id, "decision": decision})
+    return {"ok": True}
+
+
+def op_report(body: dict) -> dict:
+    sid = body.get("session")
+    with STORE.lock:
+        s = STORE.sessions.get(sid)
+        if s:
+            s["last_seen"] = now()
+            s["last_action"] = (body.get("message") or "")[:200]
+            STORE.persist()
+    log_event("report", {"session": sid, "level": body.get("level") or "info",
+                         "message": body.get("message") or ""})
+    return {"ok": True}
+
+
+def op_asks(body: dict) -> dict:
+    with STORE.lock:
+        items = [a for a in STORE.asks.values() if a["status"] == "pending"]
+        if body.get("session"):
+            items = [a for a in items if a["session"] == body["session"]]
+        items.sort(key=lambda a: a["created_at"])
+        return {"ok": True, "asks": items}
+
+
+def op_status(body: dict) -> dict:
+    with STORE.lock:
+        sessions = sorted(STORE.sessions.values(), key=lambda s: s.get("last_seen", 0), reverse=True)
+        pending = [a for a in STORE.asks.values() if a["status"] == "pending"]
+        calls_mod._sweep(STORE)
+        live_calls = [calls_mod.public(c) for c in STORE.calls.values()
+                      if c["status"] not in calls_mod.TERMINAL]
+        return {
+            "ok": True,
+            "sessions": sessions,
+            "pending_asks": pending,
+            "calls": live_calls,
+            "counts": {
+                "sessions": len(sessions),
+                "active": sum(1 for s in sessions if s.get("state") in ("idle", "working", "blocked")),
+                "blocked": sum(1 for s in sessions if s.get("state") == "blocked"),
+                "pending_asks": len(pending),
+                "calls": len(live_calls),
+            },
+        }
+
+
+def op_spawn(body: dict) -> dict:
+    """Manager 启动一个新会话（headless codebuddy 进程）。"""
+    task = (body.get("task") or "").strip()
+    if not task:
+        return {"ok": False, "error": "task required"}
+    exe = shutil.which("codebuddy") or shutil.which("cbc")
+    if not exe:
+        return {"ok": False, "error": "codebuddy CLI not found on PATH"}
+    sid = new_id("s")
+    name = (body.get("name") or sid).strip()
+    cwd = body.get("cwd") or os.getcwd()
+    logfile = HOME / f"child_{sid}.log"
+    env = dict(os.environ)
+    env["WBM_SESSION"] = sid
+    env["WBM_NAME"] = name
+    port = _read_port()
+    if port:
+        env["WBM_URL"] = f"http://127.0.0.1:{port}"
+    cmd = [exe, "-p", task, "--session-id", sid]
+    if body.get("model"):
+        cmd += ["--model", body["model"]]
+    if body.get("permission_mode"):
+        cmd += ["--permission-mode", body["permission_mode"]]
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        fh = logfile.open("w", encoding="utf-8")
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x00000008
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                                creationflags=flags)
+    except Exception as exc:
+        return {"ok": False, "error": f"spawn failed: {exc}"}
+    with STORE.lock:
+        STORE.sessions[sid] = {
+            "id": sid, "name": name, "kind": "worker", "state": "working",
+            "policy": body.get("policy") or "auto", "cwd": cwd, "pid": proc.pid,
+            "joined_at": now(), "last_seen": now(), "last_action": "spawned",
+            "asks_total": 0, "pending": [], "parent": body.get("from") or "manager",
+            "log": str(logfile),
+        }
+        STORE.persist()
+    log_event("spawn", {"session": sid, "name": name, "pid": proc.pid, "task": task[:200]})
+    return {"ok": True, "session": sid, "name": name, "pid": proc.pid, "log": str(logfile)}
+
+
+ROUTES = {
+    "/join": op_join,
+    "/leave": op_leave,
+    "/heartbeat": op_heartbeat,
+    "/poll": op_poll,
+    "/direct": op_direct,
+    "/ask": op_ask,
+    "/answer": op_answer,
+    "/report": op_report,
+    "/asks": op_asks,
+    "/status": op_status,
+    "/spawn": op_spawn,
+}
+
+
+def _calls_wrap(fn):
+    """通话路由：注入 STORE，并把返回里的 _event 转发到总线。"""
+    def inner(body: dict) -> dict:
+        r = fn(STORE, body)
+        ev = r.pop("_event", None) if isinstance(r, dict) else None
+        if ev:
+            kind = ev.pop("kind", "call")
+            BUS.publish(kind, **ev)
+        return r
+    return inner
+
+
+# 通话通道：需要注入 STORE，单独包一层
+for _path, _fn in calls_mod.ROUTES_SUFFIX.items():
+    ROUTES[_path] = _calls_wrap(_fn)
+
+
+def op_export(body: dict) -> dict:
+    """导出通话时间线。fmt = md / html / json；write=true 时落盘并返回路径。"""
+    with STORE.lock:
+        calls_mod._sweep(STORE)
+        call = STORE.calls.get(body.get("call_id") or "")
+        if not call:
+            return {"ok": False, "error": "通话不存在"}
+        tl = timeline_mod.build(call)
+    fmt = (body.get("fmt") or "md").lower()
+    if fmt not in timeline_mod.DUMPS:
+        return {"ok": False, "error": f"不支持的格式: {fmt}"}
+    content = timeline_mod.DUMPS[fmt](tl)
+    if not body.get("write"):
+        return {"ok": True, "fmt": fmt, "content": content, "timeline": tl}
+    outdir = Path(body.get("outdir") or (HOME / "exports"))
+    outdir.mkdir(parents=True, exist_ok=True)
+    ext = {"md": "md", "html": "html", "json": "json"}[fmt]
+    path = outdir / f"call_{call['id']}.{ext}"
+    path.write_text(content, encoding="utf-8")
+    log_event("export", {"call": call["id"], "fmt": fmt, "path": str(path)})
+    return {"ok": True, "fmt": fmt, "path": str(path), "bytes": len(content.encode("utf-8")),
+            "timeline": tl}
+
+
+def op_events(body: dict) -> dict:
+    """取最近事件，供面板首屏填充和断线重连补偿。"""
+    since = int(body.get("since") or 0)
+    evs = BUS.since(since) if since else BUS.tail(int(body.get("limit") or 200))
+    return {"ok": True, "events": evs, "cursor": evs[-1]["seq"] if evs else since}
+
+
+ROUTES["/export"] = op_export
+ROUTES["/events"] = op_events
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "wbm/0.1"
+
+    def log_message(self, fmt, *args):  # 静音
+        pass
+
+    def _send(self, code: int, obj: dict) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _send_text(self, code: int, text: str, ctype: str = "text/plain; charset=utf-8",
+                   extra: dict | None = None) -> None:
+        raw = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except Exception:
+            pass
+
+    def _stream(self, since: int) -> None:
+        """SSE 长连接。每个订阅者一个生成器，daemon 线程不阻塞主服务。"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            self.wfile.write(b"retry: 2000\n\n")
+            self.wfile.flush()
+        except Exception:
+            return
+        try:
+            for ev in BUS.stream(since):
+                self.wfile.write(events_mod.sse_format(ev))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+
+        if parsed.path == "/ping":
+            return self._send(200, {"ok": True, "pid": os.getpid()})
+        if parsed.path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+            base = f"http://{self.headers.get('Host') or '127.0.0.1'}"
+            return self._send(200, a2a.build_agent_card(base))
+        if parsed.path in ("/", "/panel"):
+            return self._send_text(200, panel_mod.PANEL_HTML, "text/html; charset=utf-8")
+        if parsed.path == "/stream":
+            since = int(self.headers.get("Last-Event-ID") or q.get("since") or 0)
+            return self._stream(since)
+        if parsed.path.startswith("/export/"):
+            cid = parsed.path.rsplit("/", 1)[-1]
+            r = op_export({"call_id": cid, "fmt": q.get("fmt") or "html"})
+            if not r.get("ok"):
+                return self._send_text(404, r.get("error") or "not found")
+            ctype = {"html": "text/html; charset=utf-8",
+                     "md": "text/markdown; charset=utf-8",
+                     "json": "application/json; charset=utf-8"}[r["fmt"]]
+            ext = r["fmt"]
+            return self._send_text(200, r["content"], ctype,
+                                   {"Content-Disposition":
+                                    f'inline; filename="call_{cid}.{ext}"'})
+        if parsed.path.startswith("/events/stream"):
+            return self._stream(int(q.get("since") or 0))
+
+        fn = ROUTES.get(parsed.path)
+        if not fn:
+            return self._send(404, {"ok": False, "error": "not found"})
+        try:
+            self._send(200, fn(q))
+        except Exception as exc:
+            traceback.print_exc()
+            self._send(500, {"ok": False, "error": str(exc)})
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+
+        if parsed.path == "/a2a":
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                return self._send(200, {"jsonrpc": "2.0", "id": None,
+                                        "error": {"code": a2a.ERR_PARSE,
+                                                  "message": "invalid json"}})
+            base = f"http://{self.headers.get('Host') or '127.0.0.1'}"
+            if isinstance(payload, list):
+                return self._send(200, [a2a.handle_rpc(p, STORE, base) for p in payload])
+            return self._send(200, a2a.handle_rpc(payload, STORE, base))
+
+        fn = ROUTES.get(parsed.path)
+        if not fn:
+            return self._send(404, {"ok": False, "error": "not found"})
+        try:
+            body = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            return self._send(400, {"ok": False, "error": "invalid json"})
+        try:
+            self._send(200, fn(body))
+        except Exception as exc:
+            traceback.print_exc()
+            self._send(500, {"ok": False, "error": str(exc)})
+
+
+def _read_port() -> int | None:
+    try:
+        return int(PORT_FILE.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def serve(host: str = "127.0.0.1", port: int = 0) -> None:
+    HOME.mkdir(parents=True, exist_ok=True)
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.daemon_threads = True
+    actual = httpd.server_address[1]
+    PORT_FILE.write_text(str(actual), encoding="utf-8")
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    log_event("daemon.start", {"port": actual, "pid": os.getpid()})
+    print(f"wbm daemon listening on http://{host}:{actual}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        log_event("daemon.stop", {"port": actual})
+        try:
+            PORT_FILE.unlink(missing_ok=True)
+            PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="wbm 常驻编排守护进程")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=0)
+    a = ap.parse_args()
+    serve(a.host, a.port)
