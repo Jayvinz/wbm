@@ -30,25 +30,25 @@ wbm 是一个**多 agent 会话的消息中枢 + 裁决兜底**的标准 skill�
 |---|------|----------|-----------|
 | 1 | 守护进程"用一会就没了" | 裸 `Popen` 拉起，**随机端口**（`--port 0`）。进程其实还活着，只是端口变了；下一个会话连旧端口失败，判定"没起"，再拉一个。多个会话各自拉 → 雪崩重启（实测日志 6 条 listening / 6 个端口） | 固定端口 + endpoint 文件 + 单例抢占 + 服务化托管（§3） |
 | 2 | `down` 关不掉 | `down` 只是 `taskkill`，没有持久化"用户希望它停"这个**意图**；任何自愈逻辑都会把它拉回来 | `intent.json` 的 `enabled` 位：关 = 声明意图，不是杀进程（§3.6） |
-| 3 | 裁决靠活连接送达 | ask 的结果挂在内存 condition 上，会话断开即丢，重连后无从得知 | 消息落 journal，receiver 凭 cursor 重放（§10） |
+| 3 | 裁决靠活连接送达 | ask 的结果挂在内存 condition 上，会话断开即丢，重连后无从得知 | 消息落 journal，receiver 凭 cursor 重放（§11） |
 | 4 | 全量 JSON 重写 | 每次状态变更重写整个 `state.json`，进程被杀即全丢 | append-only journal + 批量 fsync + 周期快照 |
 | 5 | "谁是 Manager"靠推断 | 用 `last_seen` 猜活跃，谁最近说话谁是 | 显式租约 + 单调 epoch + 可测量的 `expiresAt` |
 | 6 | 身份自我声明 | 任何会话都能自称 manager 调 `/answer` | Gate 校验租约 token（不只是 epoch，epoch 是公开的） |
 | 7 | 策略散落在钩子里 | 钩子里的 Python 逻辑无法单测，改一处不知影响谁 | policy engine 收进 Gate，纯函数，可单测 |
-| 8 | critical 永远等人工 | 用"卡死"避免"误放行"，是更严重的失败 | 有限 deadline → `resolution{kind:fallback, value:halt}`（§5.3） |
-| 9 | 钩子阻塞会话 | 钩子内同步等消息，网络慢时整个会话卡住 | 钩子只做**有界**注入，超时即放弃本轮（§8.2） |
+| 8 | critical 永远等人工 | 用"卡死"避免"误放行"，是更严重的失败 | 有限 deadline → `resolution{kind:fallback, value:halt}`（§5.4） |
+| 9 | 钩子阻塞会话 | 钩子内同步等消息，网络慢时整个会话卡住 | 钩子只做**有界**注入，超时即放弃本轮（§9.2） |
 
 ---
 
 ## 2. 设计公理
 
-实现必须满足的不变式，测试逐条断言（§12）。
+实现必须满足的不变式，测试逐条断言（§13）。
 
 **I1 唯一中枢** — 任何跨会话消息必过 Gate。代码中不存在"把 A 的地址交给 B"的路径。
 
 **I2 永不沉默** — `requiresReply: true` 的消息，终态必然有 `resolution`。四种来源之一：`reply` / `self` / `fallback` / `policy`。不存在"没人回就永远挂着"。
 
-**I3 永不无限等待** — 每个 `requiresReply` 都有有限 `deadline`。任何 `await` / `sleep` / 网络调用都必须带超时（§5.5）。
+**I3 永不无限等待** — 每个 `requiresReply` 都有有限 `deadline`。任何 `await` / `sleep` / 网络调用都必须带超时（§5.6）。
 
 **I4 至少一次投递** — 消息先落盘再回 ACK。接收方离线不丢，上线按 cursor 取。
 
@@ -272,7 +272,7 @@ type Intent = {
 ```ts
 async function shutdown(reason: string): Promise<void> {
   state = 'draining';                 // 新请求一律 503 + Retry-After，不再接受
-  await flushJournal();               // 事件落盘（§10）
+  await flushJournal();               // 事件落盘（§11）
   await resolveAllPending('gate-shutdown');  // §5.2：所有挂起 ask 立刻兜底，绝不留悬空
   await closeServer({ timeoutMs: 3000 });    // 关闭 keep-alive 连接
   await releaseLock();
@@ -442,7 +442,7 @@ function route(msg: Message, s: State): RouteDecision {
 │   │
 │   └─ 租约有效
 │         ├─ 投递 + 挂 deadline timer
-│         ├─ 到期未回复 → §5.3 的时限分级处理
+│         ├─ 到期未回复 → §5.4 的时限分级处理
 │         └─ 期间租约失效（Manager 掉线/被接管）
 │               └─► 同"无租约"分支，立刻回信
 │
@@ -456,16 +456,104 @@ function route(msg: Message, s: State): RouteDecision {
 
 1. **无人可问时立刻回信，不让发送方等。** 等一个不存在的人是最差体验。
 2. **回信内容说明可行动选项**，不是干巴巴的 `"error"`：`{ ok:false, code:'manager-offline', hint:'可自行裁决(self) 或稍后重试' }`。
-3. **超时必须回信。** Manager 在线但一直不回，到 deadline 由 Gate 给结论（§5.3），并明确标注 `kind=policy|fallback`。
+3. **超时必须回信。** Manager 在线但一直不回，到 deadline 由 Gate 给结论（§5.4），并明确标注 `kind=policy|fallback`。
 
-### 5.3 时限分级
+### 5.3 裁决执行：子代理扇出
 
-| level | deadline | 到期处理 | 理由 |
-|-------|----------|----------|------|
-| `info` | 600s | policy 裁决 | 常规件，规则够用 |
-| `low` | 300s | policy 裁决 | 同上 |
-| `high` | 180s | policy 裁决（无规则则 fallback 保守值） | 要人看，但不能无限等 |
-| `critical` | 300s | `fallback: halt` | 干净停下并报告，不卡死 |
+**Manager 会话不亲自逐条思考。** 它是调度者，不是执行者。
+
+#### 为什么必须扇出
+
+串行裁决的耗时是 `条数 × 单条思考`。5 条 × 40s = 200s，而 `high` 的 deadline 只有 180s——**第 5 条必然兜底**。这不是极端情况，是日常队列深度下的必然结果。
+
+更糟的是它自我强化：兜底产生的结论质量低 → 需要更多复核 → 队列更长 → 更多兜底。
+
+扇出后耗时是 `向上取整(条数 / 并发) × 单条`。同样 5 条，并发 5 就是约 45s，**在超时前有 4 倍余量**。
+
+#### 执行模型
+
+```
+Manager 会话收到一批待办（inbox 返回 N 条）
+   │
+   ├─ 1. 分组：按「是否互相依赖」切分
+   │      独立件 → 并行；有依赖 → 同组串行，组间并行
+   │
+   ├─ 2. 扇出：每条（组）派一个子代理，携带最小上下文
+   │      · 只给它这一条的问题 + 相关规则 + 必要背景
+   │      · 不给它整个队列（否则每个子代理都重复读一遍全部上下文）
+   │      · 结果格式固定：{decision, confidence, reason}
+   │
+   ├─ 3. 汇聚：等全部返回（带整体超时）
+   │      · 单个子代理失败不影响其余
+   │      · 超时的子代理视为「无结论」，交回 Manager 决定
+   │
+   └─ 4. 回写：批量 reply，一次 HTTP 提交多条
+          · 单条写入毫秒级，不构成瓶颈
+          · 幂等：同一 ask_id 重复 reply 只第一次生效
+```
+
+#### 并发上限
+
+不能无限扇出（会耗尽额度与上下文）。硬上限由 Gate 侧的 `adjudication.concurrency` 控制：
+
+| 队列深度 N | 并发 | 说明 |
+|---|---|---|
+| 1–5 | = N | 全并行 |
+| 6–10 | 5 | 两轮 |
+| > 10 | 5 | 超出部分排队，且必须分批反馈进度，避免发送方以为被遗忘 |
+
+默认 `concurrency = 5`，可在 `intent.json` 调整。**上限存在的意义不是省资源，而是让"最坏耗时"可计算**——这是能给 deadline 定值的前提。
+
+#### 子代理的结论不算最终裁决
+
+子代理产出的是**建议**，`resolution.by` 记为 `manager:<子代理标识>`，`kind` 仍为 `reply`（因为是 Manager 授权的）。这样审计时能区分：
+
+- `reply` + `by=manager` — Manager 亲自判的
+- `reply` + `by=manager:sub-7` — 子代理判的，Manager 认可
+- `fallback` + `by=gate` — Gate 兜底
+
+三者可信度不同，事后追责和调规则时用途完全不同。
+
+#### 失败降级
+
+扇出不是必需的。以下情况自动退回串行或兜底，**不阻塞发送方**：
+
+| 情况 | 处理 |
+|---|---|
+| 无法派子代理（平台不支持/额度耗尽） | 退回串行，且**只处理最紧急的 K 条**，其余立即兜底并说明 |
+| 子代理全部超时 | Manager 拿到"无结论"清单，自行决定或让 Gate 兜底 |
+| 分组本身耗时过长 | 超过 20s 直接放弃分组，按到达顺序扇出 |
+
+关键原则：**扇出是优化，不是依赖。** 它失败时系统仍然给出结论（可能质量差些），而不是卡住。
+
+### 5.4 时限分级
+
+deadline 必须按「**排队等待 + 思考时间**」两段计算，不能只按单条思考时间：
+
+```
+deadline = createdAt + queueFloor(level) + thinkBudget(level)
+                                    ↑
+                          实际还会被 admitAt 修正：
+                          deadline = max(createdAt + queueFloor,
+                                         admitAt   + thinkBudget)
+```
+
+`admitAt` 是这条消息被纳入某批裁决的时刻。用 `max` 的原因：如果排队很久，纯按 `createdAt` 算会一进来就超期；纯按 `admitAt` 算又会让发送方等过久。两者取大，既保证发送方有下限，也保证 Manager 有足够思考时间。
+
+| level | queueFloor | thinkBudget | 到期处理 | 说明 |
+|-------|-----------|-------------|----------|------|
+| `info` | 600s | 120s | policy 裁决 | 常规件，规则够用 |
+| `low` | 300s | 120s | policy 裁决 | 同上 |
+| `high` | 180s | 120s | policy 裁决（无规则则 fallback 保守值） | 要人看，但不能无限等 |
+| `critical` | 300s | 180s | `fallback: halt` | 干净停下并报告，不卡死 |
+
+`thinkBudget` 与 §5.3 的并发上限共同给出**最坏耗时保证**：
+
+```
+最坏耗时 ≈ queueFloor + 向上取整(队列深度 / 并发) × 单条上限
+```
+
+举例：`high` + 队列 10 + 并发 5 + 单条 30s = 180s 内可完成两轮。若实际超出了，说明并发配置或单条耗时失控，**这是需要调参的信号，不是加大 deadline 的理由**——加 deadline 只会掩盖问题。
 
 `critical` 的 `halt` 语义（v1 设计错误已修正）：
 
@@ -475,7 +563,7 @@ function route(msg: Message, s: State): RouteDecision {
 
 `deadline` 在消息创建时算定写入 journal，不依赖内存 timer。Gate 重启后从 journal 恢复，把已超期的当场兜底。**timer 是加速器，journal 才是真相。**
 
-### 5.4 policy engine
+### 5.5 policy engine
 
 纯函数，无 IO，可完整单测：
 
@@ -498,7 +586,7 @@ function advise(session: Session, msg: Message, rules: Rule[]): Advice;
 
 `wouldDecide(msg)`：这条会不会被规则当场裁掉？用于决定"要不要叫醒 Manager"——不需要人管的消息不该产生 `ask.pending` 噪音。
 
-### 5.5 有界性审计（每个可能的阻塞点）
+### 5.6 有界性审计（每个可能的阻塞点）
 
 | 阻塞点 | 上限 | 超时行为 |
 |--------|------|----------|
@@ -515,7 +603,7 @@ function advise(session: Session, msg: Message, rules: Rule[]): Advice;
 
 **静态检查进 CI**：AST 扫描 `src/` 下所有 `await`、`setTimeout`、`fetch`、`sleep`、`wait`，缺少显式 timeout 参数即失败。这是 I3 的机器保证，不靠自觉。
 
-### 5.6 劣化三态
+### 5.7 劣化三态
 
 ```
 normal ──► degraded ──► read-only
@@ -561,7 +649,58 @@ normal ──► degraded ──► read-only
 
 ---
 
-## 7. CLI 契约
+## 7. 通信通道：CLI（定案）
+
+### 7.1 决定与理由
+
+**双向通信统一通过 CLI 实现，不走 MCP。** 三个理由按重要性排序：
+
+**① 钩子只能执行 shell 命令。** 这是决定性的一条。唤醒休眠 Manager 唯一的落点是钩子，而钩子能做的只有"跑一个命令、读它的 stdout"。如果通信走 MCP，钩子这条路仍然得单独写一遍 CLI——**等于维护两套协议、两套错误处理、两套超时**。走 CLI，则正常收发与唤醒共用同一条代码路径。
+
+**② 稳定性与可测性。** CLI 是同步的、退出码明确的、可单独执行的。每个命令能在终端里手跑、能写集成测试、能在 bug 发生时用一行命令复现。MCP 工具必须经由模型调用，测试要先构造一次模型轮次，排障时无法脱离会话验证。
+
+**③ 不依赖宿主能力。** MCP 工具是否可用取决于客户端版本与配置；CLI 只要有 Node 就能跑。Gate 本身也要在无 IDE 环境下工作（服务化常驻），不该把核心接口绑在某个客户端的 MCP 实现上。
+
+### 7.2 MCP 的位置：可选薄壳，非必需
+
+如果后续希望"模型直接调工具、不经过 Bash"，可以加一个 MCP 薄壳，但它**只做转发**：
+
+```
+MCP tool: wbm_ask(args) → 内部 execFile('bin/wbm.mjs', ['ask', ...]) → 返回 stdout
+```
+
+硬约束：
+
+- 薄壳**无状态**，不持有队列、不做决策
+- 薄壳**不能替代 CLI**：删掉它，一切照常工作
+- 工具调用**必须有界**（≤5s），超时返回 `pending` + id，绝不让模型卡在工具里
+- 生命周期 ≤ 会话，**绝不承担常驻职责**
+
+这样 MCP 是"语法糖"，不是"基础设施"。任何把状态或常驻放进 MCP 的设计都是错的——那会退化成 §1 表格里第 1 条（进程随会话消失）。
+
+### 7.3 与 MCP 的能力边界（为什么不能双向）
+
+必须写清楚，避免以后重新讨论：
+
+| 能力 | MCP | CLI |
+|------|-----|-----|
+| 会话主动发起请求 | ✓ 工具调用 | ✓ 命令 |
+| 接收响应（同步） | ✓ 工具返回值 | ✓ stdout + 退出码 |
+| **服务端主动推给会话** | ✗ 结构上不可行 | ✗ 同样不可行 |
+| 会话休眠时收到通知 | ✗ | ✗ |
+| 被钩子调用 | ✗ 钩子只跑 shell | ✓ |
+| 会话结束后继续存在 | ✗ 进程随会话销毁 | ✓（独立进程） |
+
+两个 ✗ 是**宿主的限制，不是平台的缺陷**：会话是按轮存在的，没有"轮次之外执行代码"的能力。所以"实时推送"必须换成两个替代品：
+
+1. **轮边界注入**（钩子）—— 会话还在，只是要等下一轮
+2. **deadline 兜底**（Gate）—— 等不到就自己给结论
+
+这套设计从一开始就不依赖推送，所有消息都先落盘、按 cursor 取。**通信是否"实时"由轮次决定，不由协议决定。**
+
+---
+
+## 8. CLI 契约
 
 用户侧唯一入口。所有命令都有 `--json` 输出，便于 Agent 解析。
 
@@ -582,11 +721,15 @@ normal ──► degraded ──► read-only
   wbm claim [--name <n>]           申请租约（打印 epoch）
   wbm release
   wbm handoff --to <session>
+  wbm adjudicate [--batch] [--concurrency 5]
+                                   取一批待办并扇出子代理裁决（§5.3）
+                                   由 Manager 会话调用；--batch 一次处理全部
 
 消息
   wbm send <msg> [--to <id|manager>] [--level <l>]
   wbm ask <question> [--level <l>] [--wait 30s]
-  wbm reply <id> <answer>
+  wbm reply <id> <answer> [--kind reply|self]
+  wbm reply --batch <file|->        批量 reply，一次提交多条（扇出汇聚用）
   wbm inbox [--since <seq>] [--peek]      取待处理，--peek 不推进游标
   wbm watch [--since <seq>] [--timeout 120s]
   wbm tail                                 跟 SSE 实时流
@@ -616,11 +759,21 @@ normal ──► degraded ──► read-only
 
 三种返回覆盖全部情况，**没有第四种（悬挂）**。这是 I2/I3 在接口层的落实。
 
+`reply --batch` 是扇出汇聚的专用入口，格式：
+
+```jsonc
+// stdin 或文件，每行一个
+{"ask_id":"m_1","decision":"continue","kind":"reply","by":"manager:sub-3","reason":"..."}
+{"ask_id":"m_2","decision":"stop","kind":"reply","by":"manager:sub-4","reason":"..."}
+```
+
+单次上限 50 条，超出分多次提交。返回逐条结果 + 汇总，**允许部分失败**（不因一条无效整批回滚）。
+
 ---
 
-## 8. Skill 形态
+## 9. Skill 形态
 
-### 8.1 SKILL.md 只写三件事
+### 9.1 SKILL.md 只写三件事
 
 1. **何时用**：多会话协作、需要跨会话裁决、需要"有人管着"
 2. **命令路由表**：用户说什么 → 执行什么命令
@@ -628,18 +781,36 @@ normal ──► degraded ──► read-only
 
 不含实现细节。实现细节在 `references/`，需要时才读。
 
-### 8.2 钩子的角色（唯一允许"主动"的地方）
+### 9.2 钩子的角色（唯一允许"主动"的地方）
 
-钩子不是通信通道，只做**有界注入**：
+钩子不是通信通道，只做**有界注入**。它是普通 shell 执行者，所以调用的就是 §8 的同一批 CLI 命令——**没有第二套接口**（§7.1 的直接收益）。
 
-| 钩子 | 时机 | 做什么 | 上限 |
-|------|------|--------|------|
-| `Stop` | 每轮结束 | 若自己是 Manager，把待办摘要经 `exit 2` 注入，让会话继续处理 | 1.5s，超时即返回 0 |
-| `UserPromptSubmit` | 用户发言前 | 判断"提示词是否要求接管"，是则注入租约上下文 | 1.5s |
+| 钩子 | 时机 | 执行什么 | 上限 |
+|------|------|----------|------|
+| `Stop` | 每轮结束 | `wbm inbox --peek --json`，有待办则 `exit 2` 注入摘要让会话继续 | 1.5s，超时即返回 0 |
+| `UserPromptSubmit` | 用户发言前 | 判断"提示词是否要求接管"，是则 `wbm claim` 并注入租约上下文 | 1.5s |
 
-Stop 钩子的 `exit 2` 是唯一让会话"不结束"的原生机制，用它实现"Manager 留任"——但必须配合**预算**（最多续 N 轮）与**空闲检测**（连续 M 轮无新消息就停），否则会话永不退出。
+`Stop` 钩子的注入内容必须包含**队列深度与建议动作**，让 Manager 一轮就能决定扇出规模：
 
-### 8.3 自然语言 → 命令 的映射（示例）
+```jsonc
+<system-reminder data-role="wbm-manager">
+你是当前 Manager（epoch=7），有 4 条待办等你裁决：
+  m_12 [high] 数据库迁移是否可回滚？
+  m_13 [low]  日志级别默认值？
+  m_14 [info] 测试用例命名规范？
+  m_15 [critical] 生产是否允许直接改配置？
+无依赖关系，建议执行：wbm adjudicate --batch --concurrency 4
+（扇出后约 40s 可完成；当前最早一条剩余 120s）
+</system-reminder>
+```
+
+注意最后一行：**把剩余时间和建议并发写进注入**，Manager 不需要自己算 deadline，直接照着执行。这是"减少一轮思考"的细节，但直接决定它能否在超时前完成。
+
+`exit 2` 是唯一让会话"不结束"的原生机制，用它实现"Manager 留任"——但必须配合**预算**（最多续 N 轮）与**空闲检测**（连续 M 轮无新消息就停），否则会话永不退出。
+
+**无钩子时的降级**：用户拒绝安装钩子（或平台不支持），则 Manager 无法被唤醒，所有 ask 走 deadline 兜底。此时 `wbm status` 必须显式标注"钩子未安装：Manager 不会主动接活，只能依赖兜底"。不假装正常。
+
+### 9.3 自然语言 → 命令 的映射（示例）
 
 | 用户说 | 执行 |
 |--------|------|
@@ -651,7 +822,7 @@ Stop 钩子的 `exit 2` 是唯一让会话"不结束"的原生机制，用它实
 
 ---
 
-## 9. Web 面板
+## 10. Web 面板
 
 只读为主，单页，零构建（原生 HTML + fetch + SSE）。
 
@@ -667,9 +838,9 @@ Stop 钩子的 `exit 2` 是唯一让会话"不结束"的原生机制，用它实
 
 ---
 
-## 10. 存储
+## 11. 存储
 
-### 10.1 append-only journal
+### 11.1 append-only journal
 
 ```
 ~/.wbm/
@@ -692,13 +863,13 @@ Stop 钩子的 `exit 2` 是唯一让会话"不结束"的原生机制，用它实
 
 不用 SQLite：`node:sqlite` 在 Node 22 仍是 experimental，`better-sqlite3` 需原生编译，与"零依赖单文件分发"冲突。JSONL + 快照在这个数据量级（万级事件/天）完全够用，且**人类可读**、可直接 `grep`——排障价值远高于查询性能。
 
-### 10.2 启动恢复
+### 11.2 启动恢复
 
 ```
 1. 读 snapshot.json（若有）→ 得到 seq=N 的投影
 2. 读 journal 中 seq > N 的事件 → 重放
 3. 扫描所有 requiresReply 且 status ∉ {resolved,expired}：
-   - deadline 已过 → 立即兜底（§5.3）
+   - deadline 已过 → 立即兜底（§5.4）
    - deadline 未过 → 重建 timer
 4. 检查租约：expiresAt 已过 → 记 manager.expired，进入"无人"状态
 5. 写 gate.ready
@@ -708,7 +879,7 @@ Stop 钩子的 `exit 2` 是唯一让会话"不结束"的原生机制，用它实
 
 ---
 
-## 11. 项目结构与构建
+## 12. 项目结构与构建
 
 ```
 wbm/
@@ -724,7 +895,7 @@ wbm/
       journal.ts      # append + 批量 fsync + 轮转
       snapshot.ts
       projection.ts   # 内存状态机，所有变更经此
-      recovery.ts     # §10.2
+      recovery.ts     # §11.2
     gate/
       server.ts       # HTTP 路由
       singleton.ts    # §3.4 锁
@@ -733,7 +904,7 @@ wbm/
       fallback.ts     # §5.2 兜底树
       timers.ts       # deadline 管理（唯一 timer 来源）
       lease.ts        # §4.3
-      policy.ts       # §5.4 纯函数
+      policy.ts       # §5.5 纯函数
       sse.ts
     service/
       index.ts        # 三级选择
@@ -759,9 +930,9 @@ wbm/
 
 ---
 
-## 12. 测试
+## 13. 测试
 
-### 12.1 分层
+### 13.1 分层
 
 | 层 | 范围 | 手段 |
 |----|------|------|
@@ -770,7 +941,7 @@ wbm/
 | L3 | 故障注入 | 杀 Gate、断 SSE、锁竞争、只读磁盘、时钟回跳 |
 | L4 | 不变式 | 随机压测 5000 条消息，断言 I1-I8 |
 
-### 12.2 必测清单（按设计公理组织）
+### 13.2 必测清单（按设计公理组织）
 
 **兜底专项**
 1. 无 Manager 时 ask → 立刻 `manager-offline`，耗时 < 100ms
@@ -802,12 +973,35 @@ wbm/
 **有界性专项**
 22. 静态扫描：`src/` 内所有 await/fetch/sleep 均带 timeout
 23. `ask --wait` 不超时值 +1s
-24. shutdown 超过 8s 强制退出
-25. journal fsync 卡住 → 降级但服务继续
+
+**扇出裁决专项（§5.3）**
+24. 5 条独立件 → `adjudicate --batch` 在 `thinkBudget` 内全部完成（假时钟验证）
+25. 并发上限生效：10 条 + 并发 5 → 恰好 2 批，不是 10 批也不是 1 批
+26. 单条子代理失败 → 其余照常完成，失败条目有明确标记
+27. 全部子代理超时 → 不卡住，交回 Manager 并可后续兜底
+28. 分组正确性：有依赖的两条不被并行（构造 A 依赖 B 的场景）
+29. `reply --batch` 部分失败 → 无效条目不回滚整批，逐条报告
+30. 扇出产生的 resolution，`by` 形如 `manager:sub-N`，`kind=reply`
+31. 扇出不可用时（模拟平台不支持）→ 退回串行且只处理最紧急 K 条，其余立即兜底
+
+**时限模型专项（§5.4）**
+32. `deadline = max(createdAt + queueFloor, admitAt + thinkBudget)`
+33. 排队很久后 `admitAt` 修正生效：不因 `createdAt` 早而一进来就超期
+34. 队列深度 × 单条耗时超过 `thinkBudget` 时**触发告警**而非静默兜底
+
+**CLI 通道专项（§7）**
+35. 钩子内只调 CLI，代码中不存在 `hooks → MCP` 的调用路径
+36. 若启用 MCP 薄壳，删掉它后全部功能仍可用（实证）
+37. MCP 薄壳工具调用 ≤5s 返回，超时返回 `pending` 而非挂起
+38. CLI 每条命令可单独手跑，退出码语义明确（0 成功 / 1 用户错误 / 2 环境错误）
+
+**收尾**
+39. shutdown 超过 8s 强制退出
+40. journal fsync 卡住 → 降级但服务继续
 
 ---
 
-## 13. 落地顺序
+## 14. 落地顺序
 
 按"能验证的最小闭环"推进，每步可独立验收。
 
@@ -815,17 +1009,22 @@ wbm/
 |--------|------|----------|
 | **M1** | `core` + `store`（journal/投影/恢复）+ 假时钟单测 | L1 全绿；杀掉进程后重放状态一致 |
 | **M2** | `gate` 单例 + 固定端口 + endpoint + shutdown | 测试 10-17 全绿（常驻专项） |
-| **M3** | 路由 + 兜底树 + 时限 + policy | 测试 1-9 全绿（兜底专项） |
-| **M4** | CLI + SSE + `ask/reply/inbox` | 双会话手动走通全流程 |
-| **M5** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
-| **M6** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着" |
-| **M7** | Web 面板 + doctor + gc | 排障一条命令定位 |
+| **M3** | 路由 + 兜底树 + policy | 测试 1-9 全绿（兜底专项） |
+| **M4** | CLI + SSE + `ask/reply/inbox` + 时限模型 | 测试 32-34、38 全绿；双会话手动走通 |
+| **M5** | 扇出裁决 `adjudicate --batch` + `reply --batch` | 测试 24-31 全绿（扇出专项） |
+| **M6** | 三级服务化 + `on/off/service` | 真机验证：重启机器/关终端/杀进程三种场景 |
+| **M7** | 钩子（Stop / Prompt）+ SKILL.md | 自然语言驱动走通"你来管着"；测试 35 全绿 |
+| **M8** | Web 面板 + doctor + gc | 排障一条命令定位 |
 
-M2 必须在 M3 之前：**常驻不成立，兜底再优雅也没机会执行。** 这是 v1 的教训。
+三条排序理由，都是踩过的坑：
+
+1. **M2 在 M3 之前**——常驻不成立，兜底再优雅也没机会执行。
+2. **M5 在 M7 之前**——钩子唤醒的前提是 Manager 一轮能处理完，否则唤醒了也超时，白耗额度。
+3. **M4 的时限模型先于 M5 的扇出**——不先把 deadline 算对，扇出的效果无法验证（可能本来就够快，也可能本来必超）。
 
 ---
 
-## 14. 已知风险与取舍
+## 15. 已知风险与取舍
 
 1. **L1 在 Windows 计划任务下能否在用户未登录时运行** → 默认 `ONLOGON`（登录后起），不追求"未登录也在"。`ONSTART` 需要管理员，不做。
 2. **固定端口有冲突风险** → 递增探测覆盖；endpoint 文件让 Client 总能找到。
@@ -846,4 +1045,6 @@ M2 必须在 M3 之前：**常驻不成立，兜底再优雅也没机会执行�
 | 身份 | epoch（公开，可抄） | epoch + 私密 token |
 | 兜底 | 不存在 | 决策树 + 四类 resolution |
 | 超时 | 部分缺失 | 全链路有界 + CI 静态检查 |
+| **裁决** | **Manager 逐条串行，必超时** | **子代理扇出，并发有上限，最坏耗时可算** |
+| **通信通道** | Python 钩子各自直连 | **统一 CLI，钩子与正常收发共用一条路径** |
 | 通信 | 存在 P2P 痕迹 | 唯一中枢，代码里没有 P2P 路径 |
